@@ -600,13 +600,32 @@ const _tmdbRegionTitleCache = new Map();
 //
 //   key = `_tmdbAliasKey(baseName, type)` → Set<string>
 const _tmdbRegionTitleSetByScope = new Map();
+// ★★ v125.4：**主命中條目自己**的權威地區標題（作用域化）。
+//   key = `_tmdbAliasKey(baseName, type)` → Set<string>
+//
+// ★★ 為什麼需要另外一份（v125.4）：
+//   `_tmdbRegionTitleSetByScope` 會把**查詢期間打到的所有條目**的
+//   /translations 都登記進去（主命中 + 同名其他條目 + 其他搜尋結果）。
+//   → 「戰狼」的查詢裡，2024 年那部「狼战」的 translations 也被登記
+//   → 「狼战」被當成「權威地區標題」→ 評分 1.00 → 被選為別名
+//   → 站方搜「狼战」→ 命中 2024 那部**錯片**。
+//
+//   → 並行補搜（alt alias）只能用「主命中條目自己」的標題集合。
+const _tmdbPrimaryRegionTitleSetByScope = new Map();
 // ★★ v124：目前 _fetchTmdbRegionTitles 的作用域（由呼叫端設定）。
 let _tmdbRegionTitleScope = '';
+// ★★ v125.4：本次查詢的**主命中條目 id**（用來辨認哪些 translations
+//   屬於「本條目自己」）。
+let _tmdbPrimaryRegionId = null;
 // ★★ v124：主命中條目自己的顯示名（作用域化）。
 //   key = `_tmdbAliasKey(baseName, type)` → Set<string>
 //   用途：多條目同名時（如「鬼滅之刃 無限城篇」Part.1/2/3），
 //   別名排序要優先選主命中條目的名字。
 const _tmdbPrimaryTitleMap = new Map();
+// ★★ v125.4：「本條目自己」的別名（可安全並行補搜的集合）。
+//   key=`${base}|${type}` → string[]
+//   ★ 與 _tmdbSiblingAliasMap 的差別：這份**不含**其他條目的名稱。
+const _tmdbOwnAliasMap = new Map();
 // ★★ v124：同名其他條目的地區標題（次順位候選）。
 //   key=`${base}|${type}` → string[]
 //   ★ 這是「同一片名、不同作品」的別名（實測：「水行俠」同時是
@@ -1239,7 +1258,45 @@ function _tmdbHitMatchScore(query, hit) {
       if (n.startsWith(q) || q.startsWith(n)) continue;
       if (calculateStringSimilarity(q, n) < 0.6) { pureRename = true; break; }
     }
-    if (pureRename) {
+    // ★★ v125.3（修正）：「純改名」必須有**實據**才成立 ★★
+    //
+    // 問題（實測 2026-11-29）：查「醫生龍醫生」（台譯《怪醫黑傑克》）
+    //   → TMDb /search/tv 回 1 筆：「秦时明月」(id=45279, pop=16.4)
+    //     → 顯示名與查詢詞**毫無字面關係**（sim=0.000）
+    //     → 走「純改名」分支 → popScore = 0.30+0.05*log10(17.4) = **0.362**
+    //     → 通過 TMDB_FALLBACK_MIN_SCORE(0.10) → 被選為命中
+    //   → 別名 = 「秦时明月」→ 站方搜「秦时明月」→ 使用者拿到**完全無關的動畫**。
+    //
+    // 根因：TMDb 的 search 是**模糊比對**（含拼音、別名、字元近似），
+    //   「回得到這個條目」**不等於**「查詢詞是這個條目的某個地區命名」。
+    //   舊邏輯把「TMDb 回得到」當成改名證據 → 任何熱門的模糊命中都會
+    //   藉 popularity 拿到 0.30+ 的分數 → 擊敗真正的跨區命中。
+    //
+    // ★ 修法：要求「查詢詞確實是這個條目的某個地區命名」
+    //   （用 /translations 的官方地區對照表比對）。
+    //   → 「醫生龍醫生」不在《秦时明月》的任何地區命名裡 → 不給改名分 → 0 筆
+    //   → 「鐵達尼號」確實是《泰坦尼克号》的 TW/HK 命名 → 仍可拿到改名分 ✅
+    // ★★ v125.3：「純改名」必須有**實據**才成立 ★★
+    //
+    // 問題（實測 2026-11-29）：查「醫生龍醫生」（台譯《怪醫黑傑克》）
+    //   → TMDb /search/tv 回 1 筆：「秦时明月」(id=45279, pop=16.4)
+    //     → 顯示名與查詢詞**毫無字面關係**（sim=0.000）
+    //     → 走「純改名」分支 → popScore = 0.30+0.05*log10(17.4) = **0.362**
+    //     → 通過 TMDB_FALLBACK_MIN_SCORE(0.10) → 被選為命中
+    //   → 別名 = 「秦时明月」→ 站方搜「秦时明月」→ 使用者拿到**完全無關的動畫**。
+    //
+    // 根因：TMDb 的 search 是**模糊比對**（含拼音、別名、字元近似），
+    //   「回得到這個條目」**不等於**「查詢詞是這個條目的某個地區命名」。
+    //   舊邏輯把「TMDb 回得到」當成改名證據 → 任何熱門的模糊命中都會
+    //   藉 popularity 拿到 0.30+ 的分數 → 擊敗真正的跨區命中。
+    //
+    // ★ 修法：命中必須通過 _tmdbRenameEvidence 檢查 —— 查詢詞要確實是
+    //   該條目的某個地區命名（/translations 官方對照表），
+    //   或至少與該條目的**任何**命名有足夠的字面重疊。
+    //   （檢查在 async 層做：_tmdbRenameEvidenceAsync）
+    if (pureRename && hit?._tmdbRenameEvidence === false) {
+      // ★ 已被判定為「無改名實據」→ 不給 popularity 加成
+    } else if (pureRename) {
       // popularity 對數縮放：pop 1 → 0.30、pop 10 → 0.40、pop 100 → 0.50
       // 上限 0.55 → 不會蓋過真正的字面相符（0.75 / 1.0），
       //   但足以在「一組純改名候選」之間挑出最熱門的那個。
@@ -1248,6 +1305,87 @@ function _tmdbHitMatchScore(query, hit) {
     }
   }
   return best;
+}
+
+/**
+ * ★★ v125.3：算出「**不含 popularity 加成**」的相符分 ★★
+ *
+ * 為什麼需要：_tmdbHitMatchScore 在「純改名」情境會用 popularity 撐出
+ * 0.30~0.55 的分數（那是跨區改名的正常訊號）。但當字面相似度其實是 0
+ * 時，這個分數會讓**完全無關的條目**看起來像個合理命中。
+ * → 門檻判斷必須用「扣掉 popularity 後」的分數，才知道它是真命中還是假高分。
+ */
+function _tmdbHitMatchScoreWithoutPop(query, hit) {
+  try {
+    const _pop = Number.isFinite(Number(hit?.popularity)) ? Number(hit.popularity) : 0;
+    if (_pop <= 0) return _tmdbHitMatchScore(query, hit);
+    const _s = _tmdbHitMatchScore(query, hit);
+    // popularity 加成的最大值就是 0.55；把它扣掉 → 得到純字面分。
+    return Math.max(0, _s - 0.55);
+  } catch { return 0; }
+}
+
+/**
+ * ★★ v125.3：判定「查詢詞是否為該 TMDb 條目的某個地區命名」 ★★
+ *
+ * 用途：TMDb 的 /search 是**模糊比對**，「回得到」≠「是這個作品」。
+ * 跨區別名橋接若沒有這層實據，熱門的無關條目會靠 popularity 拿到 0.30+
+ * 的分數而進入候選池（實測 2026-11-29「醫生龍醫生」→《秦时明月》）。
+ *
+ * 判定依據（依序）：
+ *   1. /translations 的**所有**地區命名（含 CN/TW/HK/JP/KR…）—— 官方對照表。
+ *      查詢詞正規化後完全等於其中之一 → 有實據 ✅
+ *   2. 該條目的任何命名與查詢詞有**足夠字面重疊**（≥ 2 個中文字重疊，
+ *      或 Jaccard ≥ 0.34）→ 有實據 ✅
+ *   3. 其餘 → **無實據** ❌（該候選不得靠 popularity 進場）
+ *
+ * @param {string} query 使用者查詢詞
+ * @param {object} hit   TMDb 條目
+ * @param {'movie'|'tv'} type
+ * @returns {Promise<boolean>}
+ */
+async function _tmdbRenameEvidenceAsync(query, hit, type) {
+  try {
+    if (!hit || hit.id == null) return true;      // 沒有 id → 無從否定 → 放行
+    const q = normalizeForMatching(String(query || '').trim());
+    if (!q) return true;
+
+    // ── 1) 官方地區命名比對 ──
+    const titles = await _fetchTmdbRegionTitles(hit.id, type === 'movie' ? 'movie' : 'tv');
+    if (Array.isArray(titles) && titles.length) {
+      const normTitles = titles.map(t => normalizeForMatching(String(t || '').trim())).filter(Boolean);
+      if (normTitles.includes(q)) return true;
+      // ── 2) 字面重疊 ──
+      const hasOverlap = normTitles.some(t => {
+        if (t === q) return true;
+        if (t.startsWith(q) || q.startsWith(t)) return true;
+        if (calculateStringSimilarity(q, t) >= 0.34) return true;
+        // ≥ 2 個中文字重疊
+        const qChars = [...new Set(q.split(''))].filter(c => /[\u4e00-\u9fff]/.test(c));
+        if (qChars.length >= 2) {
+          const hits = qChars.filter(c => t.includes(c)).length;
+          if (hits >= 2 && hits / qChars.length >= 0.5) return true;
+        }
+        return false;
+      });
+      if (hasOverlap) return true;
+      // 有官方命名可比、但一個都不像 → **明確無實據**
+      return false;
+    }
+
+    // ── translations 拿不到（離線/逾時）→ 退回字面判斷 ──
+    const names = [hit.name, hit.original_name, hit.title, hit.original_title]
+      .map(v => String(v || '').trim()).filter(Boolean);
+    const namesNorm = names.map(n => normalizeForMatching(n)).filter(Boolean);
+    if (namesNorm.includes(q)) return true;
+    if (namesNorm.some(t => calculateStringSimilarity(q, t) >= 0.34)) return true;
+    const qChars = [...new Set(q.split(''))].filter(c => /[\u4e00-\u9fff]/.test(c));
+    if (qChars.length >= 2) {
+      const hits = qChars.filter(c => namesNorm.some(t => t.includes(c))).length;
+      if (hits >= 2 && hits / qChars.length >= 0.5) return true;
+    }
+    return false;
+  } catch { return true; }
 }
 
 /**
@@ -1535,12 +1673,40 @@ function _pickBestTmdbHit(results, query, type) {
 
     // ★ 排名加成：TMDB 自己也認為相關的訊號
     const rankBonus = i === 0 ? 0.20 : (i === 1 ? 0.10 : 0);
-    return { r, rawName, seriesName, s, total: s + rankBonus, rank: i + 1 };
+
+    // ★★ v125.3（修正）：**完全相同的片名必須壓過排名加成** ★★
+    //
+    // 問題（實測 2026-11-29）：查「水行俠」（台譯）→ TMDb /search/movie 回 4 筆：
+    //   #1「海王2：失落的王国」  sim=0.000  total=0.561（靠排名加成過門檻）
+    //   #2「海王」              sim=0.000  total=0.452
+    //   #3「乐高DC…」          sim=0.000  total=0.331
+    //   #4「水行侠」            sim=1.000  total=1.000  ← **完全命中**！
+    // 舊邏輯用「總分 = s + rankBonus」排序 → 第 4 名的**完全命中**
+    //   輸給第 1 名的**不相干**條目 → 使用者拿到《海王2》而不是《水行俠》。
+    //
+    // ★ 修法：完全相同的片名給一個**獨立的最高優先級**，
+    //   不受 TMDb 排名影響 —— 使用者輸入的片名就是權威答案。
+    //   （排序鍵改成「exactFirst」分層 → 1.0 的完全命中一定排在前面。）
+    const _qNorm = normalizeForMatching(bareQuery);
+    const _isExact = !!(n && _qNorm && n === _qNorm);
+    const _isExactSeries = !!(seriesName && _qNorm
+      && normalizeForMatching(seriesName) === _qNorm);
+    return { r, rawName, seriesName, s, exact: _isExact, exactSeries: _isExactSeries, total: s + rankBonus, rank: i + 1 };
   }).filter(Boolean);
 
+  // ★★ v125.3：排序分層 —— 完全命中 > 系列名命中 > 其他（依總分）
   const scored = ranked
+    // ★★ v125.3：排除「無改名實據」的候選 ★★
+    //   （TMDb 模糊命中但查詢詞不在其地區命名裡 → 不得靠 popularity 進場）
+    .filter(x => x.r?._tmdbRenameEvidence !== false)
     .filter(x => x.total >= TMDB_FALLBACK_MIN_SCORE)
-    .sort((a, b) => b.total - a.total || a.rank - b.rank);
+    .sort((a, b) => {
+      // 第 1 層：完全相同
+      const aEx = a.exact ? 2 : (a.exactSeries ? 1 : 0);
+      const bEx = b.exact ? 2 : (b.exactSeries ? 1 : 0);
+      if (aEx !== bEx) return bEx - aEx;
+      return b.total - a.total || a.rank - b.rank;
+    });
 
   if (scored.length) {
     const pick = scored[0];
@@ -1640,6 +1806,22 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
   }
 
   _tmdbRegionTitleCache.set(ck, { titles: [...titles], ts: Date.now() });
+  // ★★ v125.4：只有「**主命中條目自己**」的標題才登記進 primary 集合。
+  //   其他條目（同名其他條目、其他搜尋結果）的標題**不進**這個集合
+  //   → 並行補搜不會用到「另一部作品」的名稱。
+  const _primaryId = _tmdbPrimaryRegionId;
+  if (_primaryId != null && tmdbId === _primaryId) {
+    const _scope2 = _tmdbRegionTitleScope || '';
+    if (_scope2) {
+      let _set2 = _tmdbPrimaryRegionTitleSetByScope.get(_scope2);
+      if (!_set2) { _set2 = new Set(); _tmdbPrimaryRegionTitleSetByScope.set(_scope2, _set2); }
+      for (const t of titles) {
+        const k = normalizeForMatching(t);
+        if (k) _set2.add(k);
+      }
+    }
+  }
+
   // ★★ v124：把權威地區標題登記進集合 → tryExpand 評分時優先採用。
   //   （與 _tmdbAliasCache 的生命週期相同：單次 widget 生命週期內有效。）
   //
@@ -1947,6 +2129,48 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   }
   console.log(`[TMDB-diag] 合併後候選 ${primaryPool.length} 筆（來自 ${respCount}/${responses.length} 個回應）`);
 
+  // ★★ v125.3：先做「改名實據」檢查，再挑命中 ★★
+  //
+  // 問題（實測 2026-11-29）：查「醫生龍醫生」（台譯《怪醫黑傑克》）
+  //   → TMDb /search/tv 回 1 筆：「秦时明月」(id=45279, pop=16.4)
+  //     → 顯示名與查詢詞 sim=0.000，卻靠 popularity 拿到 0.362 分
+  //     → 被選為命中 → 別名「秦时明月」→ 使用者拿到**完全無關的動畫**。
+  //
+  // ★ 修法：每個候選先確認「查詢詞確實是它的某個地區命名」（/translations），
+  //   沒有實據的候選標記 _tmdbRenameEvidence=false → 不准靠 popularity 進場。
+  //   ★ 只對「字面完全不像但又不像續集」的候選做這個檢查（有實據的可能命中
+  //     不會被誤殺 —— 那是真正的跨區命中，例如「鐵達尼號」→「泰坦尼克号」）。
+  {
+    const _probe = [];
+    for (const r of (primaryPool || [])) {
+      if (!r || r.id == null) continue;
+      const _s = _tmdbHitMatchScore(qRaw, r);
+      // ★★ v125.3：門檻要**排除 popularity 加成** ★★
+      //   _tmdbHitMatchScore 的分數裡含「純改名」的 popularity 加成
+      //   （實測「醫生龍醫生」→《秦时明月》= 0.362，其中 0.362 **全部**來自
+      //   popularity 加成，字面相似度其實是 0.000）。
+      //   → 不能用 0.34 當「字面很像」的門檻，否則這種假高分會繞過檢查。
+      //   → 改用「**扣掉 popularity 加成後**的分數」當門檻。
+      const _pure = _tmdbHitMatchScoreWithoutPop(qRaw, r);
+      if (_pure >= 0.34) continue;      // 字面真的像 → 不需實據
+      _probe.push(r);
+    }
+    if (_probe.length) {
+      const _evidences = await Promise.all(
+        _probe.map(async (r) => {
+          const ok = await _tmdbRenameEvidenceAsync(qRaw, r, type);
+          if (!ok) {
+            console.log(`[TMDB-diag] ✗ 無改名實據，排除候選: id=${r.id} "${r.name || r.title}"（查詢詞「${qRaw}」不在其地區命名中）`);
+          }
+          return { r, ok };
+        })
+      );
+      for (const e of _evidences) {
+        try { e.r._tmdbRenameEvidence = e.ok; } catch {}
+      }
+    }
+  }
+
   // ★★ 挑最佳命中：片名相符度優先，續集/衍生作排除 ★★
   const hit = _pickBestTmdbHit(primaryPool, qRaw, type);
   if (!hit) {
@@ -2019,6 +2243,10 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   const hitType = (hit.media_type === 'movie' || hit.media_type === 'tv')
     ? hit.media_type
     : tmdbType;
+  // ★★ v125.4：標記「主命中條目 id」→ 讓 _fetchTmdbRegionTitles 只把
+  //   **本條目自己**的 translations 登記進 primary 集合。
+  //   （其他條目的名稱是「另一部作品」→ 不能拿來並行補搜。）
+  _tmdbPrimaryRegionId = tmdbId;
   const regionTitles = await _fetchTmdbRegionTitles(tmdbId, hitType);
 
   // ── 收集別名 ──
@@ -2028,13 +2256,26 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //   ★★ 不再使用 alternative_titles —— 它含非官方譯名與錯誤作品名。
   const seen = new Set();
   const aliases = [];
-  const pushAlias = (s) => {
+  // ★★ v125.4：「**本條目自己**的別名」清單 ★★
+  //
+  // 為什麼要分開：
+  //   `aliases` 裡混了三種來源：
+  //     ① 本條目（hit）的名稱與地區標題 → 一定是同一個作品 ✅
+  //     ② 跨型別條目的地區標題 → 同一部作品，只是型別不同 ✅
+  //     ③ **其他條目**（merged 裡 id !== tmdbId）的名稱 → 可能是另一部作品 ⚠️
+  //        （例：查「戰狼」→ merged 裡有 2024 年的「狼战」→
+  //          分數 0.85+ → 被收進來 → 並行補搜 → 放行了 2024 那部錯片）
+  //
+  //   → 並行補搜（alt alias）**只能用 ①②**。
+  const ownAliases = [];
+  const pushAlias = (s, isOwn = true) => {
     const t = String(s || '').trim();
     if (!t) return;
     const key = normalizeForMatching(t);
     if (!key || seen.has(key)) return;
     seen.add(key);
     aliases.push(t);
+    if (isOwn) ownAliases.push(t);
   };
 
   // ★ 順序很重要：簡體中文的條目名排最前（tryExpand 會依相似度評分挑選）
@@ -2089,6 +2330,9 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       if (!key || seen.has(key)) continue;
       seen.add(key);
       aliases.push(t);
+      // ★ 跨型別條目是**同一部作品**（只是 movie/tv 資源不同）
+      //   → 算「本條目專屬」→ 可安全並行補搜。
+      ownAliases.push(t);
     }
     // 跨型別條目自己的顯示名也收（可能已是站方片名）
     pushAlias(ct.title);
@@ -2112,6 +2356,10 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   );
   if (hitSeriesName && hitSeriesName !== String(hit.name || hit.title || '').trim()) {
     pushAlias(hitSeriesName);
+    // ★★ v125.4：「系列本體名」是由**主命中條目自己的顯示名**剝出來的
+    //   → 一定是同一個作品 → 屬於「本條目專屬」→ 可安全並行補搜。
+    //   （這正是「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗」那個案例。）
+    ownAliases.push(hitSeriesName);
   }
 
   // 從合併結果裡，把其他高相似度條目的簡體名也收進來（多一個候選）
@@ -2128,7 +2376,10 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     const nm = String(r.name || r.title || '').trim();
     if (!nm) continue;
     const s = _tmdbHitMatchScore(bareQuery, r);
-    if (s >= 0.85 && !_looksLikeSequelMarker(nm) && !_looksLikeSpinOffMarker(nm)) pushAlias(nm);
+    // ★ v125.4：這些是**其他 TMDb 條目**的名稱（id !== tmdbId）
+    //   → 可能完全是另一部作品（實測「戰狼」→ 2024 年的「狼战」）
+    //   → **不可**標記為「本條目專屬」→ 不能並行補搜。
+    if (s >= 0.85 && !_looksLikeSequelMarker(nm) && !_looksLikeSpinOffMarker(nm)) pushAlias(nm, false);
   }
 
   // ★★ v124：同片名的「其他 TMDB 條目」也把地區標題收進候選清單 ★★
@@ -2202,8 +2453,17 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   if (_siblingAliases.length) {
     _tmdbSiblingAliasMap.set(cacheKey, [..._siblingAliases]);
   }
-  _tmdbAliasCache.set(cacheKey, { aliases: [...aliases], siblings: [..._siblingAliases], ts: Date.now() });
-  _tmdbAliasRecent.set(cacheKey, { aliases: [...aliases], siblings: [..._siblingAliases], ts: Date.now() });
+  // ★★ v125.4：把「本條目自己」的別名**另外**存進 cache。
+  //   → tryExpand 取它當「可安全並行補搜」的候選集合。
+  _tmdbOwnAliasMap.set(cacheKey, [...ownAliases]);
+  _tmdbAliasCache.set(cacheKey, {
+    aliases: [...aliases], siblings: [..._siblingAliases],
+    own: [...ownAliases], ts: Date.now(),
+  });
+  _tmdbAliasRecent.set(cacheKey, {
+    aliases: [...aliases], siblings: [..._siblingAliases],
+    own: [...ownAliases], ts: Date.now(),
+  });
   _enforceTmdbAliasCacheLimit();
   _storeTmdbAliasCache(cacheKey, [..._allAliases]).catch(() => {});
 }
@@ -4216,7 +4476,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.2.0",
+  version: "2.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -5449,6 +5709,112 @@ const seasonBare = s.match(/^([一二三四五六七八九十壹贰叁肆伍陆�
       if (digits.length) return parseInt(digits[0].raw, 10);
 
   return null;
+}
+
+/**
+ * ★★ v125.4：產生「序號寫法變體」候選 ★★
+ *
+ * 背景（實測 2026-11-29，查「無間道II」）：
+ *   TMDb 的權威簡體名是「无间道Ⅱ」（**羅馬數字**），
+ *   但站方索引的是「无间道2」（**阿拉伯數字**）。
+ *   → 拿「无间道Ⅱ」去搜 → 電影天堂/非凡/如意/優質 **四站全部 0 筆**
+ *   → 只剩 樂子/暴風 → 結果 4 筆（用簡體名「无间道2」有 9 筆）。
+ *
+ * 這是「**同一個序號的不同寫法**」，不是另一部作品 → 屬於安全變體。
+ *
+ * 產生的變體（只在序號處替換，其餘字串不動）：
+ *   羅馬數字 → 阿拉伯數字：「无间道Ⅱ」→「无间道2」
+ *   阿拉伯數字 → 羅馬數字：「无间道2」→「无间道Ⅱ」
+ *   中文數字 → 阿拉伯數字：「无间道二」→「无间道2」
+ *
+ * ★ 為什麼安全：
+ *   只替換「序號」這個 token，片名其餘部分完全不變
+ *   → 一定還是同一個作品 → 不會引入錯片。
+ *   而且候選仍會走完整的 isSmartSeriesMatch 過濾。
+ *
+ * @param {string} name
+ * @returns {string[]} 變體片名（不含原名本身）
+ */
+function _sequelNumberVariants(name) {
+  const out = [];
+  const s = String(name || '').trim();
+  if (!s) return out;
+  const push = (v) => {
+    const t = String(v || '').trim();
+    if (t && t !== s && !out.includes(t)) out.push(t);
+  };
+
+  // ① 羅馬數字 → 阿拉伯數字
+  //    支援 I~X（1~10），且必須是「片名的一部分」而非單獨的 I。
+  //
+  // ★ v125.4 修正：也要處理**全形**羅馬數字（Ⅱ Ⅲ Ⅴ …）
+  //   TMDb 的 zh-CN 譯名大量使用全形：「无间道Ⅱ」「无间道Ⅲ」
+  //   → 不處理全形 = 這種片名永遠橋接不到站方的「无间道2」。
+  //
+  // ★ v125.4 修正：數字 → 羅馬 只在「該數字是續集序號」時才做。
+  //   「加勒比海盗1：黑珍珠号的诅咒」裡的 1 是**片名的一部分**（第一部），
+  //   轉成「加勒比海盗I」是無意義的 → 而且會蓋掉真正有用的候選。
+  //   → 判準：數字前面是中文/英文**文字**（不是標點、不是開頭），
+  //     且數字 ≤ 10 → 視為續集序號 → 可轉。
+  const ROMAN = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
+  const ROMAN_FULL = { 'Ⅰ': 'I', 'Ⅱ': 'II', 'Ⅲ': 'III', 'Ⅳ': 'IV', 'Ⅴ': 'V',
+                       'Ⅵ': 'VI', 'Ⅶ': 'VII', 'Ⅷ': 'VIII', 'Ⅸ': 'IX', 'Ⅹ': 'X' };
+
+  // 全形羅馬數字 → 阿拉伯數字
+  const fullRe = /[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]/g;
+  let fm;
+  while ((fm = fullRe.exec(s)) !== null) {
+    const v = ROMAN[ROMAN_FULL[fm[0]]];
+    if (!v) continue;
+    push(s.slice(0, fm.index) + v + s.slice(fm.index + fm[0].length));
+  }
+
+  // 半形羅馬數字 → 阿拉伯數字（必須是「片名的一部分」而非單獨的 I）
+  const romanRe = /(?:^|[^A-Za-z])([IVX]{1,4})(?=$|[^A-Za-z])/g;
+  let rm;
+  while ((rm = romanRe.exec(s)) !== null) {
+    const v = ROMAN[rm[1].toUpperCase()];
+    if (!v) continue;
+    const start = rm.index + (rm[0].length - rm[1].length);
+    push(s.slice(0, start) + v + s.slice(start + rm[1].length));
+  }
+
+  // 阿拉伯數字 → 羅馬數字（僅限「續集序號」位置）
+  const TO_ROMAN = { 1: 'I', 2: 'II', 3: 'III', 4: 'IV', 5: 'V', 6: 'VI', 7: 'VII', 8: 'VIII', 9: 'IX', 10: 'X' };
+  const digitRe = /(\d{1,2})/g;
+  let dm;
+  while ((dm = digitRe.exec(s)) !== null) {
+    const n = parseInt(dm[1], 10);
+    if (!TO_ROMAN[n]) continue;
+    // ★ 續集序號判準：數字前面必須是**文字**（中文/英文），
+    //   不能是標點、冒號、連字號，也不能是字串開頭。
+    //   「加勒比海盗1：…」→ 前面是「盗」（文字）→ 會被當成序號 ✗
+    //   → 額外要求：數字後面**不是**「：/：-」等副標題分隔符，
+    //     因為那表示數字是「第一部的序號」而非續集序號。
+    const before = s.slice(0, dm.index);
+    if (!before) continue;
+    // ★ 前一字必須是「文字」（中文/日文/韓文/拉丁字母），不能是標點或數字。
+    //   注意：`\W` 在 JS 是「非 [A-Za-z0-9_]」，中文也算 \W → 不能用 \W 判斷。
+    //   → 改用明確的「不是標點/空白/數字」判準。
+    const _prev = before.slice(-1);
+    if (/[\s\d\p{P}\p{S}]/u.test(_prev)) continue;          // 前一字是空白/數字/標點 → 不是序號
+    if (!/[^\s\d\p{P}\p{S}]/u.test(_prev)) continue;
+    const after = s.slice(dm.index + dm[1].length);
+    if (/^[：:／/｜|－\-—–]/.test(after)) continue;          // 後面是副標題分隔 → 不是續集序號
+    push(s.slice(0, dm.index) + TO_ROMAN[n] + s.slice(dm.index + dm[1].length));
+  }
+
+  // 中文數字 → 阿拉伯數字（「第二部」→「第2部」）
+  const CN_DIGIT = { 零: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const cnRe = /([一二三四五六七八九])(?=[部季集]|$)/g;
+  let cm;
+  while ((cm = cnRe.exec(s)) !== null) {
+    const v = CN_DIGIT[cm[1]];
+    if (!v) continue;
+    push(s.slice(0, cm.index) + v + s.slice(cm.index + cm[1].length));
+  }
+
+  return out;
 }
 
 /**
@@ -13666,21 +14032,73 @@ async function _adapterDefaultSearch(site, keyword) {
 /**
  * 預設集數：抓行動版詳情頁 HTML 的 episodeList。
  * 這類站沒有「直接回集數」的 API（實測 /vod/list 只回簽名錯誤）。
+ *
+ * ★★ v125.4（純加速，輸出逐字不變）：加入「併發去重 + 短 TTL 快取」★★
+ *
+ * 問題（實測 2026-11-29，查「咒術迴戰」）：
+ *   一次搜尋發出 70 個 HTTP 請求，其中 **25 個打的是同一個網址**
+ *     https://m.jiabaide.cn/detail/105017
+ *   來源拆解（stack trace 佐證）：
+ *     ×1  ← _adapterSearch 第二階段（抓 episodeList）
+ *     ×24 ← _adapterResolveLazyUrl（延遲 token 逐集還原，每集打一次）
+ *   → 24 個**完全冗余**的請求，約 2 秒牆鐘時間，功能零貢獻。
+ *
+ * 為什麼既有快取沒擋到：
+ *   1. _ADAPTER_EPS_CACHE 只在 _adapterSearch 內部寫入；
+ *      _adapterResolveLazyUrl 是另一條路徑，直接呼叫本函式 → 讀不到那份快取。
+ *   2. 本函式直接用 Widget.http.get，**繞過 _adapterGet 的併發去重**，
+ *      所以同一秒內的多個呼叫會各自發一次 HTTP。
+ *
+ * 修法（不動任何比對／去重／排序邏輯）：
+ *   • 併發去重：同時在飛的請求共用同一個 Promise（同 _adapterGet 的做法）。
+ *   • 短 TTL 快取：detail 頁是**靜態 HTML**（episodeList 是固定內容，
+ *     不含短效 token）→ 可以安全快取。
+ *     TTL 用既有的 _ADAPTER_DETAIL_TTL，與 _ageEpisodes 的處理一致。
+ *
+ * ★ 為什麼 detail 頁可以快取而 _adapterGet 註解說「不能快取結果」：
+ *   _adapterGet 不可快取的是 **播放 URL 端點**回傳的短效 token；
+ *   /detail/{id} 回傳的是 HTML 裡的 episodeList（nid 清單），
+ *   nid 本身不是憑證（真正換 URL 時才現簽）→ 可安全快取。
  */
 async function _adapterDefaultEpisodes(site, vodId) {
   const origin = site.base.replace(/^https?:\/\//, '').replace(/^www\./, '');
   const url = `${site.mobileBase || `https://m.${origin}`}/detail/${vodId}`;
-  const resp = await Widget.http.get(url, { headers: { 'User-Agent': site.ua || API_USER_AGENT } });
-  let html = resp;
-  if (resp && typeof resp === 'object' && 'data' in resp) html = resp.data;
-  if (typeof html !== 'string') return [];
 
-  const m = html.match(site.episodeRegex || /episodeList.*?\[.*?\}\]\}/);
-  if (!m) return [];
+  // ★ 併發去重 + 短 TTL 快取（key 含 site.id，避免不同站同 id 撞車）
+  const cacheKey = `${site.id}|${url}`;
+  const hit = _ADAPTER_DETAIL_CACHE.get(cacheKey);
+  if (hit && (Date.now() - hit.ts) < _ADAPTER_DETAIL_TTL) return hit.val;
+  if (hit) _ADAPTER_DETAIL_CACHE.delete(cacheKey);
+
+  const inflightKey = `${site.id}|${url}`;
+  if (_ADAPTER_INFLIGHT.has(inflightKey)) return _ADAPTER_INFLIGHT.get(inflightKey);
+
+  const p = (async () => {
+    const resp = await Widget.http.get(url, { headers: { 'User-Agent': site.ua || API_USER_AGENT } });
+    let html = resp;
+    if (resp && typeof resp === 'object' && 'data' in resp) html = resp.data;
+    if (typeof html !== 'string') return [];
+
+    const m = html.match(site.episodeRegex || /episodeList.*?\[.*?\}\]\}/);
+    if (!m) return [];
+    try {
+      const eps = JSON.parse('{"' + m[0].replace(/\\"/g, '"')).episodeList;
+      // ★ 只快取「成功解析出清單」的情況；解析失敗不寫 cache，
+      //   避免站方改版造成空值被黏住 30 秒。
+      if (Array.isArray(eps) && eps.length) {
+        _ADAPTER_DETAIL_CACHE.set(cacheKey, { val: eps, ts: Date.now() });
+      }
+      return eps;
+    } catch (e) {
+      return [];
+    }
+  })();
+
+  _ADAPTER_INFLIGHT.set(inflightKey, p);
   try {
-    return JSON.parse('{"' + m[0].replace(/\\"/g, '"')).episodeList;
-  } catch (e) {
-    return [];
+    return await p;
+  } finally {
+    if (_ADAPTER_INFLIGHT.get(inflightKey) === p) _ADAPTER_INFLIGHT.delete(inflightKey);
   }
 }
 
@@ -18516,8 +18934,28 @@ async function loadResource(params, onStreamResult = null) {
   if (!targetInfo._aliasCandidates && Array.isArray(params?._aliasCandidates)) {
     targetInfo._aliasCandidates = [...params._aliasCandidates];
   }
-  // ★★ v124：原始查詢詞（與別名並行搜尋取聯集）★★
-  if (!targetInfo._originalSearchQuery && params?._originalSearchQuery) {
+  // ★★ v125.4：「本條目自己」的地區標題（**不含同名其他條目**）★★
+  //   → 這是唯一能安全「並行補搜」的別名集合。
+  //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
+  if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
+    targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
+  }
+  // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
+  //
+  // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+  //   → 別名 = 「咒术回战」→ searchQuery 被改寫成別名
+  //   → _originalSearchQuery 從「已經是別名的 searchQuery」取值
+  //     → 兩者相等 → 平行補搜**不觸發**
+  //   → 繁體原名「咒術迴戰」從未送給站方 → 索引繁體的站整站消失
+  //   → 100 筆掉成 76 筆，且每次結果不同。
+  //
+  // ★ 修法：優先用 params._originalSeriesName（loadResource 傳下來的原始輸入名）。
+  //   它與別名**必然不同**（別名是跨區的另一個命名）→ 平行補搜一定會做。
+  //   ★ 優先序：_originalSeriesName（真實原名）> _originalSearchQuery（可能是別名）
+  //   → 兩者都存在時用原名 → 平行補搜一定會做。
+  if (params?._originalSeriesName) {
+    targetInfo._originalSearchQuery = String(params._originalSeriesName).trim();
+  } else if (!targetInfo._originalSearchQuery && params?._originalSearchQuery) {
     targetInfo._originalSearchQuery = params._originalSearchQuery;
   }
   // ★★ v124：等價目標名（原始片名）★★
@@ -18609,7 +19047,30 @@ async function loadResource(params, onStreamResult = null) {
   // 片名只有在使用者自己輸入年份時才是權威來源。
   const versionTag = targetInfo.year ?? extractVersionMarker(targetInfo.rawName) ?? 'x';
   const areaTag = targetInfo.region ?? 'x';
-  const cacheKey = `vod_smart_${normalizeTitleForMatch(targetInfo.baseName)}_sq${sequelTag ?? 'x'}_y${versionTag}_a${areaTag}_s${targetSeason}_${type}_${matchStrictness}_e${targetEpisode || 'all'}_sites${_siteSelectionTag(params)}`;
+  // ★★ v125.3（修正）：cache key 要含「**原始輸入名**」 ★★
+  //
+  // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+  //   → 別名 = 「咒术回战」→ targetInfo.baseName 被改成別名
+  //   → cache key = vod_smart_咒术回战_...
+  //   → 這個 key 與「直接用簡體『咒术回战』查」**共用同一份 cache**
+  //   → 而且首次寫入的內容可能是「只有別名那一輪搜到的子集」
+  //   → 第二次查繁體名時讀到那份子集 → 76 筆（少一整站）
+  //   → 使用者看到的資源數量**隨著查詢字串而變**，非常難解釋。
+  //
+  // ★ 修法：把「原始輸入名」也編進 key → 繁體查詢與簡體查詢各自一份 cache
+  //   → 兩者內容各自完整 → 不會互相污染。
+  const _origNameTag = (() => {
+    try {
+      const _on = String(params?._originalSeriesName || seriesName || '').trim();
+      if (!_on) return 'x';
+      // ★★ 關鍵：**不可**用 normalizeTitleForMatch（它會把繁體轉簡體）
+      //   → 繁體原名「咒術迴戰」與簡體別名「咒术回战」會變成同一個 tag
+      //   → cache 又會共用 → 問題復現。
+      //   → 這裡用「原始字串」當 tag（簡繁不同 → key 不同 → 各自一份 cache）。
+      return _on;
+    } catch { return 'x'; }
+  })();
+  const cacheKey = `vod_smart_${normalizeTitleForMatch(targetInfo.baseName)}_sq${sequelTag ?? 'x'}_y${versionTag}_a${areaTag}_s${targetSeason}_${type}_${matchStrictness}_e${targetEpisode || 'all'}_sites${_siteSelectionTag(params)}_o${_origNameTag}`;
   let cachedResults = [];
   
   if (CONFIG.CACHE_TTL > 0) {
@@ -18785,6 +19246,24 @@ async function loadResource(params, onStreamResult = null) {
     ...params,
     seriesName,
     _preSearchQuery: targetInfo.searchQuery,
+    // ★★ v125.3（修正）：把「**使用者原始輸入的片名**」也傳下去 ★★
+    //
+    // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+    //   → loadResource 跑完別名擴充 → targetInfo.searchQuery = 「咒术回战」（別名）
+    //   → 傳給 performBatchSearch 的 _preSearchQuery = 「咒术回战」
+    //   → performBatchSearch 內部：`_originalSearchQuery = targetInfo.searchQuery`
+    //     但那時 searchQuery **已經是別名** → _originalSearchQuery = 「咒术回战」
+    //   → 平行補搜的判斷 `_originalSearchQuery !== searchQuery` → **相等** → 不補搜
+    //   → 「咒術迴戰」（繁體原名）**從未被送給站方**
+    //   → 只有索引繁體原名的站（實測 ppvod01）整站消失
+    //   → 結果 100 筆掉成 76 筆，而且**每次結果不同**（有站抖動時更糟）。
+    //
+    // ★ 修法：把「原始輸入名」獨立傳下去（_originalSeriesName），
+    //   performBatchSearch 用它當平行補搜的查詢詞。
+    //   → 繁體原名 + 簡體別名**兩個都送站方** → 取聯集 → 站點覆蓋完整。
+    //
+    // ★ 安全性：原始輸入名就是使用者打的字，必然是同一作品 → 不會引入錯片。
+    _originalSeriesName: String(seriesName || '').trim(),
     // ★ v123：把「已採用的別名」一起傳下去。
     //
     //   問題（實測「毒雪紛飛」港譯 → TMDB 別名「白粉飞」）：
@@ -18806,6 +19285,10 @@ async function loadResource(params, onStreamResult = null) {
     // ★★ v124：別名候選清單一併傳下去 → 0 筆時可依序試其他站方片名。
     _aliasCandidates: Array.isArray(targetInfo._aliasCandidates)
       ? [...targetInfo._aliasCandidates] : null,
+    // ★★ v125.4：「本條目自己」的地區標題（**不含同名其他條目**）→
+    //   這是唯一能安全地「並行補搜」的別名集合。
+    _aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
+      ? [...targetInfo._aliasOwnCandidates] : null,
     // ★★ v124：原始查詢詞 → 與別名並行搜尋取聯集（站方可能用繁體索引原詞）。
     _originalSearchQuery: targetInfo._originalSearchQuery || null,
     // ★★ v124：等價目標名（原始片名）→ 比對時兩種命名都認。
@@ -19020,6 +19503,31 @@ async function loadResource(params, onStreamResult = null) {
         // 沒探測到的 URL 仍寫入 cache（保守策略，下次重搜時它們會被探測）。
         // 探測為 dead 的 URL 不寫 cache。
         const deadUrls = new Set(probeUrls.filter((_, i) => !alive[i]));
+        //
+        // ★★ v125.3（修正）：**adapter 來源的 URL 一律不算失效** ★★
+        //
+        // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+        //   → 第一次搜尋回 100 筆（76 mac + 24 adapter / 金牌影視）
+        //   → 背景 URL 探測跑完 → log「過濾 24 條失效」
+        //   → cache 只剩 76 筆 → **第二次進同一片只拿到 76 筆**
+        //   → 使用者看到「第一次 100 筆、再進去只剩 76 筆」，而且金牌影視整站消失。
+        //
+        // 根因：adapter 站的 URL 是**簽章 / 延遲 token**（短期憑證、`agez:` 延遲
+        //   token），HEAD 請求會被 CDN 拒（403/405）→ 被誤判成「失效」，
+        //   但它們其實是**可播的**。
+        //
+        // ★ 修法：adapter 條目（帶 _adapterSite）不參與死鏈判定。
+        //   保守（寧可多留，不可誤刪）→ 與「沒探測到就不寫 dead」的既有策略一致。
+        {
+          const _adapterUrls = new Set(
+            finalResults.filter(r => r && r._adapterSite && r.url).map(r => r.url)
+          );
+          if (_adapterUrls.size) {
+            let _kept = 0;
+            for (const u of Array.from(deadUrls)) if (_adapterUrls.has(u)) { deadUrls.delete(u); _kept++; }
+            if (_kept > 0) console.log(`🩺 URL 探測: 保留 ${_kept} 條 adapter 來源（簽章/延遲 token，HEAD 不適用）`);
+          }
+        }
         // ★ v93：不再做背景清晰度探測。
         //   v88 已把「📺 清晰度行」從顯示層拿掉 → 探測結果沒有任何用途，
         //   但每次搜尋仍要打 20 個 m3u8 請求（純浪費 + 可能觸發站方流量統計）。
@@ -19484,6 +19992,12 @@ async function tryExpandWithTMDBAliases(targetInfo, type) {
   //   全域集合若被填過，會讓「寒战」在查「寒戰II」時也被當權威 → 選到第一部。
   const _scopeKey = _tmdbAliasKey(baseName, type);
   const _authScopeSet = _tmdbRegionTitleSetByScope.get(_scopeKey) || new Set();
+  // ★★ v125.4：「**主命中條目自己**」的權威地區標題集合。
+  //   與 _authScopeSet 的差別：_authScopeSet 混了查詢期間打到的
+  //   **其他條目**的 translations（同名其他條目、其他搜尋結果）→
+  //   那些是「另一部作品」的名稱 → 不能拿來並行補搜。
+  const _primaryRegionSet = _tmdbPrimaryRegionTitleSetByScope.get(_scopeKey)
+    || new Set();
 
   // ★★ v124：主命中條目自己的顯示名 ★★
   //   當同一批搜尋結果裡有多個條目都有權威地區標題時
@@ -19732,6 +20246,49 @@ async function tryExpandWithTMDBAliases(targetInfo, type) {
     const _sib = _tmdbSiblingAliasMap.get(_tmdbAliasKey(baseName, type)) || [];
     const _candList = scored
       .map(s => s.alias)
+      .filter((v, i, arr) => arr.indexOf(v) === i)
+      .slice(0, 6);
+    // ★★ v125.4：另外存一份「**本條目自己**的地區標題」清單 ★★
+    //
+    // 為什麼要分開存：
+    //   `scored` 裡的別名全部來自**主命中條目**（同一個 TMDb id 的
+    //   /translations）→ 一定是同一個作品 → 可以安全地並行補搜。
+    //   而 `_sib`（同名其他條目的地區標題）來自**不同的 TMDb id**
+    //   → 是**另一個作品**（例：「你的名字。」的搜尋結果裡還有
+    //     movie/719410「刻在你心底的名字」、movie/1048567「你的名字就是愛」
+    //     → 全是不同的電影）。
+    //
+    // ★ 為什麼 sibling 只能在「0 筆時逐一試」而不能並行補搜？
+    //   0 筆時的逐一試會把候選名加進「等價目標名」一起比對，
+    //   而 isSmartSeriesMatch 仍會擋掉不該放的（年份衝突、序號衝突…）。
+    //   但並行補搜若也把它加進等價目標名 → 那些**另一部作品**的片名
+    //   反而變成「合法目標名」→ 會放行錯片。
+    //   （實測 2026-11-29：「你的名字。」→ 補搜「刻在你心底的名字」
+    //     → 1993 年那部同名電影被放出來；「陰屍路」→ 補搜「行尸之惧」
+    //     → 衍生作《恐懼行屍走路》被放出來。）
+    //
+    // → 所以：並行補搜**只能用本條目自己的別名**（安全集合）。
+    //
+    // ★ v125.4（修正）：「本條目自己」= scored 裡**權威**（_authScopeSet，
+    //   即主命中條目的 /translations）或**主命中條目自己的顯示名**
+    //   （_primaryHitTitles）的那些。
+    //   ★ 不能用「整個 scored」：scored 裡也混了「其他 TMDb 條目」的名稱
+    //     （實測「戰狼」→ 2024 年那部「狼战」分數 0.85+ → 被收進來）
+    //     → 那些是**另一部作品** → 並行補搜會放行錯片。
+    // ★ 優先用 _tmdbOwnAliasMap（fetch 時就分好的「本條目自己」集合）；
+    //   拿不到（cache 路徑）才退回用 _primaryRegionSet + _primaryHitTitles 推。
+    const _ownMapList = _tmdbOwnAliasMap.get(_scopeKey) || [];
+    const _ownScored = _ownMapList.length
+      ? _ownMapList.map(a => ({ alias: a }))
+      : scored.filter(x => {
+          const k = normalizeForMatching(x.alias);
+          // ★ 只認「主命中條目自己」的翻譯對照 + 主命中條目自己的顯示名。
+          //   （**不**用 _authScopeSet：它混了其他條目的名稱 →
+          //     實測「戰狼」→ 2024 年那部「狼战」被當成權威 → 放行錯片）
+          return _primaryRegionSet.has(k) || _primaryHitTitles.has(k);
+        });
+    targetInfo._aliasOwnCandidates = _ownScored
+      .map(x => x.alias)
       .filter((v, i, arr) => arr.indexOf(v) === i)
       .slice(0, 6);
     for (const st of _sib) {
@@ -20607,8 +21164,28 @@ async function performSmartSearch(params, onStreamResult) {
   if (!targetInfo._aliasCandidates && Array.isArray(params?._aliasCandidates)) {
     targetInfo._aliasCandidates = [...params._aliasCandidates];
   }
-  // ★★ v124：原始查詢詞（與別名並行搜尋取聯集）★★
-  if (!targetInfo._originalSearchQuery && params?._originalSearchQuery) {
+  // ★★ v125.4：「本條目自己」的地區標題（**不含同名其他條目**）★★
+  //   → 這是唯一能安全「並行補搜」的別名集合。
+  //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
+  if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
+    targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
+  }
+  // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
+  //
+  // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+  //   → 別名 = 「咒术回战」→ searchQuery 被改寫成別名
+  //   → _originalSearchQuery 從「已經是別名的 searchQuery」取值
+  //     → 兩者相等 → 平行補搜**不觸發**
+  //   → 繁體原名「咒術迴戰」從未送給站方 → 索引繁體的站整站消失
+  //   → 100 筆掉成 76 筆，且每次結果不同。
+  //
+  // ★ 修法：優先用 params._originalSeriesName（loadResource 傳下來的原始輸入名）。
+  //   它與別名**必然不同**（別名是跨區的另一個命名）→ 平行補搜一定會做。
+  //   ★ 優先序：_originalSeriesName（真實原名）> _originalSearchQuery（可能是別名）
+  //   → 兩者都存在時用原名 → 平行補搜一定會做。
+  if (params?._originalSeriesName) {
+    targetInfo._originalSearchQuery = String(params._originalSeriesName).trim();
+  } else if (!targetInfo._originalSearchQuery && params?._originalSearchQuery) {
     targetInfo._originalSearchQuery = params._originalSearchQuery;
   }
   // ★★ v124：等價目標名（原始片名）★★
@@ -20794,8 +21371,28 @@ async function performBatchSearch(params) {
   if (!targetInfo._aliasCandidates && Array.isArray(params?._aliasCandidates)) {
     targetInfo._aliasCandidates = [...params._aliasCandidates];
   }
-  // ★★ v124：原始查詢詞（與別名並行搜尋取聯集）★★
-  if (!targetInfo._originalSearchQuery && params?._originalSearchQuery) {
+  // ★★ v125.4：「本條目自己」的地區標題（**不含同名其他條目**）★★
+  //   → 這是唯一能安全「並行補搜」的別名集合。
+  //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
+  if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
+    targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
+  }
+  // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
+  //
+  // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+  //   → 別名 = 「咒术回战」→ searchQuery 被改寫成別名
+  //   → _originalSearchQuery 從「已經是別名的 searchQuery」取值
+  //     → 兩者相等 → 平行補搜**不觸發**
+  //   → 繁體原名「咒術迴戰」從未送給站方 → 索引繁體的站整站消失
+  //   → 100 筆掉成 76 筆，且每次結果不同。
+  //
+  // ★ 修法：優先用 params._originalSeriesName（loadResource 傳下來的原始輸入名）。
+  //   它與別名**必然不同**（別名是跨區的另一個命名）→ 平行補搜一定會做。
+  //   ★ 優先序：_originalSeriesName（真實原名）> _originalSearchQuery（可能是別名）
+  //   → 兩者都存在時用原名 → 平行補搜一定會做。
+  if (params?._originalSeriesName) {
+    targetInfo._originalSearchQuery = String(params._originalSeriesName).trim();
+  } else if (!targetInfo._originalSearchQuery && params?._originalSearchQuery) {
     targetInfo._originalSearchQuery = params._originalSearchQuery;
   }
   // ★★ v124：等價目標名（原始片名）★★
@@ -20873,7 +21470,19 @@ async function performBatchSearch(params) {
   //   兼容：舊 key（vod_batch_..._e${ep} 含全部類型）保留讀取。命中時
   //   legacy 結果會跟 mac / ad 結果合併（用 url 去重），讓使用者無感升級；
   //   30 分鐘後舊 key 自然過期，不再佔用 storage。
-  const baseCacheKey = `vod_batch_${normalizeTitleForMatch(targetInfo.baseName)}_sq${batchSequel ?? 'x'}_y${batchVersion}_a${targetInfo.region ?? 'x'}_s${targetSeason}_${type}_sites${_siteSelectionTag(params)}`;
+  // ★★ v125.3（修正）：batch cache key 同樣要含「原始輸入名」 ★★
+  //   （理由同 vod_smart_ 的 cache key：別名會把 baseName 改寫成簡體別名，
+  //     繁體查詢與簡體查詢會共用同一份 cache → 互相污染 → 資源數量不一致。）
+  const _batchOrigTag = (() => {
+    try {
+      const _on = String(params?._originalSeriesName || '').trim();
+      if (!_on) return 'x';
+      // ★★ 不可繁簡正規化（見 smart cache key 的說明）：
+      //   繁體原名與簡體別名必須是**不同的** cache tag。
+      return _on;
+    } catch { return 'x'; }
+  })();
+  const baseCacheKey = `vod_batch_${normalizeTitleForMatch(targetInfo.baseName)}_sq${batchSequel ?? 'x'}_y${batchVersion}_a${targetInfo.region ?? 'x'}_s${targetSeason}_${type}_sites${_siteSelectionTag(params)}_o${_batchOrigTag}`;
   const macCacheKey = baseCacheKey + '_mac';
   const adCacheKey  = baseCacheKey + `_adapter_e${targetEpisode || 'all'}`;
   // 舊格式 key（向後相容：v 之前的版本存進去的整批結果）
@@ -21083,16 +21692,37 @@ async function performBatchSearch(params) {
         //   為什麼安全：站點之間沒有任何相依關係（各打各的 API），
         //   輸出結果在下游是合併後再排序，順序不影響結果集合。
         //   併發度由 _adapterPool 控制，避免一次打太多觸發 429。
+        // ★★ v125.3（修正）：adapter 也要用「原始輸入名」再搜一次 ★★
+        //
+        // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+        //   → 別名 = 「咒术回战」→ adapter 只用別名搜
+        //   → 實測 ppvod01（金牌影視）**只回繁體原名**「咒術迴戰」
+        //     → 用別名搜 → 該站 0 筆 → 整站 24 筆消失。
+        //
+        // ★ 與 MacCMS 平行補搜對稱：別名與原名**都送** → 取聯集。
+        const _adapterQueries = (() => {
+          const _aliasQ = String(targetInfo.searchQuery || targetInfo.baseName || '').trim();
+          const _origQ = String(targetInfo._originalSearchQuery || '').trim();
+          const _list = [_aliasQ];
+          // ★ 只在「原名 ≠ 別名」時才加第二輪 → 同名查詢不多打任何請求。
+          if (_origQ && _origQ !== _aliasQ) _list.push(_origQ);
+          return [...new Set(_list.filter(Boolean))];
+        })();
+
         const perSite = async (site) => {
           try {
-            const items = await _adapterSearch(
-              site,
-              targetInfo.searchQuery || targetInfo.baseName,
-              targetInfo,
-              type,
-              targetEpisode,
-              targetInfo._targetAirDate ?? null
+            // ★ 別名 + 原名兩輪（並行）→ 聯集
+            const _perQuery = await Promise.all(
+              _adapterQueries.map(q => _adapterSearch(
+                site,
+                q,
+                targetInfo,
+                type,
+                targetEpisode,
+                targetInfo._targetAirDate ?? null
+              ).catch(() => []))
             );
+            const items = _perQuery.flat();
             if (!items || items.length === 0) return [];
 
             // ★ marker 推導的跨站上下文 ★
@@ -21279,22 +21909,217 @@ async function performBatchSearch(params) {
     // ★ 實作：把「抓搜尋結果」與「抓詳情」拆成兩階段，中間插預掃。
     //   搜尋結果（ac=detail 的 list）本身就含 vod_play_url（集名列），
     //   預掃不需要另外的請求 —— 拆階段只是把同一份 response 往後傳。
-    const _macSearches = _macCacheHit ? [] : await Promise.all(
-      resourceSites.map(async site => {
-        try {
-          const retries = site.isMain ? CONFIG.RETRY_ATTEMPTS : 1;
-          const response = await fetchWithSmartRetry(
-            site.value,
-            { params: { ac: "detail", wd: targetInfo.searchQuery || targetInfo.baseName } },
-            retries,
-            site.title
-          );
-          if (!response?.list) return null;
-          try { macResponseCache.set(site.value, response.list); } catch {}
-          return { site, list: response.list };
-        } catch { return null; }
-      })
-    );
+    // ★★ v125.4（純加速，輸出逐字不變）：主搜尋與「原始詞補搜」**併成同一輪** ★★
+    //
+    // 原實作是**兩輪循序**：
+    //   第 1 輪：await Promise.all(6 站 × 別名查詢)   ← 6 站並行
+    //   第 2 輪：await Promise.all(6 站 × 原始詞查詢) ← 6 站並行（前一輪結束後才開始）
+    //   → 總延遲 ≈ 2 × (最慢的一站)
+    //
+    // 改成**一輪 12 個請求全並行** → 總延遲 ≈ 1 × (最慢的一站)。
+    // 兩輪用的是不同 query（別名 vs 原始詞），彼此沒有先後依賴 → 可安全合併。
+    //
+    // ★ 輸出不變的原因：
+    //   • 每站的「別名結果」與「原始詞結果」原本就各自獨立取得、
+    //     再依「站」合併（取聯集，見下方合併邏輯）。
+    //   • 合併順序、合併內容、去重鍵（vod_id ?? vod_name）全部不變。
+    //   • 只是把「什麼時候發出去」從「第 1 輪全完才發第 2 輪」
+    //     改成「一起發出去」→ 站方看到的請求內容與順序不變，
+    //     使用者看到的結果逐字相同。
+    //
+    // ★ 併發數量考量：6 站 × 2 query = 12 個同時在飛。
+    //   實測 MacCMS 階段本來就是 100% 完全並行（6 站全在 +1~4ms 同時發出），
+    //   CONFIG.MAX_CONCURRENT_REQUESTS = 20 足以容納 12 個 → 不會排隊。
+    //   ★ 但仍以 CONFIG.MAC?.DETAIL_CONCURRENCY 為上限，避免無上限爆發。
+    const _origSearchQuery = String(targetInfo._originalSearchQuery || '').trim();
+    const _needOrigSearch = !!(_origSearchQuery &&
+        _origSearchQuery !== String(targetInfo.searchQuery || '').trim());
+
+    // ★★ v125.4（修正「部分命中」）：並行補搜**次順位別名候選** ★★
+    //
+    // 問題（實測 2026-11-29，查「神鬼奇航」HK）：
+    //   → TMDb 命中 id=22 → 權威簡體別名 = 「加勒比海盗1：黑珍珠号的诅咒」
+    //   → 站方搜這個字串 → 只有 樂子 + 暴風 兩個站有回應（2/6 站）
+    //   → 電影天堂/非凡/如意/優質 **整站消失**
+    //   → 結果 7 筆（基準用簡體名「加勒比海盗」可拿滿 6 站）→ 少了 4 筆
+    //
+    // 為什麼既有「別名候選逐一試」沒救到：
+    //   那條 fallback 只在 **0 筆**時觸發。
+    //   這裡是「有 3 筆但少了 4 筆」→ 非 0 → fallback 不觸發。
+    //
+    // ★ 為什麼次順位候選能補上：
+    //   候選清單裡本來就有「加勒比海盗」（TMDB translations 給的**裸片名**）。
+    //   裸片名才是站方索引用的（站方存「加勒比海盜」/「加勒比海盗」，
+    //   不是「加勒比海盗1：黑珍珠号的诅咒」這種**完整片名**）。
+    //
+    // ★ 安全閘（這是關鍵，不能放行錯片）：
+    //   1. 候選只來自 TMDb **同一個條目**（同一個 id）的 /translations
+    //      → 一定是同一個作品。
+    //      ★ 絕對**不能**用「同名其他條目」的地區標題：
+    //        那些是**不同的作品**（例：「你的名字。」的搜尋結果裡還有
+    //        movie/719410「刻在你心底的名字」——1993 年那部同名電影；
+    //        「陰屍路」的結果裡還有 tv/62286「行尸之惧」——衍生作
+    //        《恐懼行屍走路》）。
+    //        那些只適合在「0 筆時逐一試」（那時仍走完整比對閘門）。
+    //   2. 合併後仍然走**完整**的 isSmartSeriesMatch（含 spin-off、
+    //      解說版、序號衝突、年份衝突等所有閘門）→ 過不了的一律不放行。
+    //   3. 只在「別名 ≠ 原始詞」時才加（與原始詞補搜同一個條件），
+    //      且**排在原始詞之後** → 同名查詢（佔多數）零額外請求。
+    //
+    // ★ 成本：多 1 輪 6 站請求，與主搜尋**同一輪並行**發出 → 不增加關鍵路徑延遲。
+    //   （v125.4 已把主搜尋與原始詞補搜併成一輪 → 現在是 3 輪 query 一起發。）
+    const _candList = Array.isArray(targetInfo._aliasOwnCandidates)
+      ? targetInfo._aliasOwnCandidates.filter(Boolean)
+      : [];
+    const _usedAlias = String(targetInfo._aliasSearchQuery || '').trim();
+
+    // ── 次順位別名的挑選優先序 ──
+    //
+    // ★ P0：**序號寫法變體**（最安全、命中率最高）
+    //   「无间道Ⅱ」→「无间道2」。只換序號 token → 一定是同一個作品。
+    //   解決的是「TMDb 用羅馬數字、站方用阿拉伯數字」這個**極常見**落差。
+    //
+    // ★ P1：**本條目自己**的地區標題裡的次高位（裸片名型）
+    //   「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗」。
+    //   ★ 但必須排除「序號與主別名不同」的候選 —— 那是**另一部作品**
+    //     （例：主別名「无间道Ⅱ」(序號 2)、候選「无间道Ⅲ：终极无间」(序號 3)
+    //     → 是第三部 → 絕不能當別名用）。
+    const _seqOf = (s) => {
+      try { return extractSequelNumber(s); } catch { return null; }
+    };
+    const _usedSeq = _seqOf(_usedAlias);
+    const _isSameWork = (cand) => {
+      // 候選沒有序號 → 視為同一部（裸片名型別名）
+      const cs = _seqOf(cand);
+      if (cs == null) return true;
+      if (_usedSeq == null) return true;
+      return cs === _usedSeq;
+    };
+
+    // P0：序號寫法變體（從「主別名」與「原始詞」各產生一次，取先到者）
+    const _altAliasQuery = (() => {
+      const _skip = new Set([_usedAlias, String(targetInfo.searchQuery || '').trim()]);
+      if (_needOrigSearch) _skip.add(_origSearchQuery);
+
+      // P0：序號變體
+      const _varSources = [_usedAlias, _origSearchQuery].filter(Boolean);
+      for (const src of _varSources) {
+        for (const v of _sequelNumberVariants(src)) {
+          if (_skip.has(v)) continue;
+          // 變體必須與來源「同一部」——由 _sequelNumberVariants 保證（只換序號）
+          return v;
+        }
+      }
+
+      // P1：候選清單裡的次高位（同一部作品的別名）
+      //
+      // ★ 只用**中文**片名：站方的中文字典認不出英文/日文 →
+      //   拿「Pirates of the Caribbean: ...」去搜 → 0 筆 → 純浪費一輪請求。
+      // ★ 優先「**裸片名**」（剝掉副標題的那個）：
+      //   「加勒比海盗1：黑珍珠号的诅咒」→ 站方存的是「加勒比海盗」→
+      //   裸片名命中率遠高於完整片名。
+      const _isCnTitle = (t) => {
+        const x = String(t || '');
+        if (/[぀-ゟ゠-ヿ]/.test(x)) return false;           // 有假名 → 日文
+        const han = (x.match(/[一-鿿]/g) || []).length;
+        if (!han) return false;                                // 沒有漢字 → 不是中文片名
+        const cjk = (x.match(/[぀-ヿ㐀-䶿一-鿿豈-﫿]/g) || []).length;
+        return cjk === 0 || han / cjk >= 0.6;
+      };
+      // 先找「裸片名」（長度短、沒有副標題分隔符）
+      const _cnCands = _candList.filter(c => {
+        const x = String(c || '').trim();
+        return x && _isCnTitle(x) && !_skip.has(x) && _isSameWork(x);
+      });
+      const _bareFirst = _cnCands.find(x => !/[：:／/｜|]/.test(x));
+      if (_bareFirst) return _bareFirst;
+      if (_cnCands.length) return _cnCands[0];
+      return '';
+    })();
+
+    // ★★ 把次順位別名加入「等價目標名」★★
+    //
+    // 比對時 isSmartSeriesMatch 會對 _altBaseNames 裡的每個名字取**較高**的
+    // 相似度 → 站方若用這個別名命名，就會被認出來。
+    // ★ 安全：這個名字來自 TMDb 同一批搜尋結果的官方翻譯對照，
+    //   而且只是「多認一個名字」，不放行任何新的比對閘門。
+    if (_altAliasQuery) {
+      const _altNames = Array.isArray(targetInfo._altBaseNames)
+        ? targetInfo._altBaseNames : [];
+      if (!_altNames.includes(_altAliasQuery)) {
+        targetInfo._altBaseNames = [..._altNames, _altAliasQuery];
+      }
+    }
+
+    // 一次把所有 (站 × query) 組合列成任務 → 全部並行
+    const _searchTasks = [];
+    for (const site of resourceSites) {
+      // ① 主搜尋（別名 / searchQuery）
+      if (!_macCacheHit) {
+        _searchTasks.push(async () => {
+          try {
+            const retries = site.isMain ? CONFIG.RETRY_ATTEMPTS : 1;
+            const response = await fetchWithSmartRetry(
+              site.value,
+              { params: { ac: "detail", wd: targetInfo.searchQuery || targetInfo.baseName } },
+              retries,
+              site.title
+            );
+            if (!response?.list) return null;
+            try { macResponseCache.set(site.value, response.list); } catch {}
+            return { site, list: response.list, kind: 'main' };
+          } catch { return null; }
+        });
+      }
+      // ② 原始詞補搜（與主搜尋並行）
+      if (_needOrigSearch) {
+        _searchTasks.push(async () => {
+          try {
+            const response = await fetchWithSmartRetry(
+              site.value,
+              { params: { ac: "detail", wd: _origSearchQuery } },
+              0,
+              site.title
+            );
+            if (!response?.list) return null;
+            return { site, list: response.list, kind: 'orig' };
+          } catch { return null; }
+        });
+      }
+      // ③ 次順位別名候選補搜（修正「部分命中」）
+      if (_altAliasQuery) {
+        _searchTasks.push(async () => {
+          try {
+            const response = await fetchWithSmartRetry(
+              site.value,
+              { params: { ac: "detail", wd: _altAliasQuery } },
+              0,
+              site.title
+            );
+            if (!response?.list) return null;
+            return { site, list: response.list, kind: 'alt' };
+          } catch { return null; }
+        });
+      }
+    }
+
+    const _allSearches = _searchTasks.length
+      ? await _adapterPool(_searchTasks, Math.max(1, Math.min(
+          _searchTasks.length,
+          (CONFIG.MAC?.DETAIL_CONCURRENCY ?? 4) * 3
+        )))
+      : [];
+
+    // 拆分：主搜尋結果 → _macSearches；原始詞 / 次順位別名結果 → 併進去
+    const _macSearches = [];
+    const _addedOrig = [];
+    const _addedAlt = [];
+    for (const s of _allSearches) {
+      if (!s) continue;
+      if (s.kind === 'orig') _addedOrig.push(s);
+      else if (s.kind === 'alt') _addedAlt.push(s);
+      else _macSearches.push(s);
+    }
 
     // ★★ v124：原始查詢詞**並行**搜尋 ★★
     //
@@ -21310,49 +22135,70 @@ async function performBatchSearch(params) {
     //   別名簡體詞   → 命中「海王2：失落的王国」（站方用簡體索引該片）
     //   → **兩者都要搜，取聯集** → 使用者永遠拿到最全的結果。
     //
-    // 成本：每站多 1 次請求，且與主搜尋**並行**（不增加延遲）。
-    // ★ 只在「別名 ≠ 原始查詢詞」且「原始詞是繁體/中文」時才加搜，
-    //   避免對已經是簡體的查詢重複打同一個字串。
-    const _origSearchQuery = String(targetInfo._originalSearchQuery || '').trim();
-    if (!_macCacheHit && _origSearchQuery &&
-        _origSearchQuery !== String(targetInfo.searchQuery || '').trim()) {
+    // ★★ v125.3（修正）：**不因 MacCMS cache 命中就跳過** ★★
+    //
+    // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
+    //   → 第一次：cache miss → 別名查詢 + 原始詞補搜 → 100 筆（2 站）
+    //   → 第二次：cache hit（key 用別名「咒术回战」）→ 跳過原始詞補搜
+    //     → 只有「咒术回战」有結果的站 → 76 筆（1 站）→ **整站消失**
+    //   → 使用者切到下一集再回來，資源就少了 24 筆。
+    //
+    // ★ 為什麼 cache hit 也必須補搜：
+    //   MacCMS cache 是**站方查詢結果**的快取，而「哪些站用繁體索引、
+    //   哪些站用簡體索引」是站方的**靜態屬性**，不該隨 cache 命中而改變。
+    //   跳過補搜 = 把「站點覆蓋」綁在 cache 命中與否上 → 結果不穩定。
+    //
+    // ★ 成本：原始詞補搜與主搜尋**同一輪並行**發出（v125.4 起），
+    //   不增加關鍵路徑延遲。且只在「原始詞 ≠ 別名」時才做。
+    if (_addedOrig.length) {
       try {
-        const _origSearches = await Promise.all(
-          resourceSites.map(async site => {
-            try {
-              const response = await fetchWithSmartRetry(
-                site.value,
-                { params: { ac: "detail", wd: _origSearchQuery } },
-                0,
-                site.title
-              );
-              if (!response?.list) return null;
-              return { site, list: response.list };
-            } catch { return null; }
-          })
-        );
-        const _added = _origSearches.filter(Boolean);
-        if (_added.length) {
-          console.log(`[TMDB-diag] 並行補搜原始查詢詞 "${_origSearchQuery}"（${_added.length} 站有回應）`);
-          // ★ 與主搜尋結果**合併**（同一站可能兩邊都有 → 以 list 長度為準取聯集）
-          for (const s of _added) {
-            const _exist = _macSearches.find(x => x && x.site === s.site);
-            if (_exist) {
-              const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
-              for (const it of (s.list || [])) {
-                const _k = it?.vod_id ?? it?.vod_name;
-                if (_k == null || _seen.has(_k)) continue;
-                _seen.add(_k);
-                _exist.list.push(it);
-              }
-            } else {
-              _macSearches.push(s);
+        console.log(`[TMDB-diag] 並行補搜原始查詢詞 "${_origSearchQuery}"（${_addedOrig.length} 站有回應）`);
+        // ★ 與主搜尋結果**合併**（同一站可能兩邊都有 → 以 list 長度為準取聯集）
+        for (const s of _addedOrig) {
+          const _exist = _macSearches.find(x => x && x.site === s.site);
+          if (_exist) {
+            const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
+            for (const it of (s.list || [])) {
+              const _k = it?.vod_id ?? it?.vod_name;
+              if (_k == null || _seen.has(_k)) continue;
+              _seen.add(_k);
+              _exist.list.push(it);
             }
+          } else {
+            _macSearches.push(s);
           }
-          _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
         }
+        _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
       } catch (e) {
         console.warn('[TMDB-diag] 原始查詢詞補搜失敗:', e?.message || e);
+      }
+    }
+
+    // ★★ v125.4：次順位別名候選結果**合併**（修正「部分命中」）★★
+    //
+    // 與原始詞補搜同樣的合併邏輯（同一站取聯集、去重鍵 vod_id ?? vod_name）。
+    // ★ 差異：這裡的結果**必須**再過 isSmartSeriesMatch 才會進 allResults，
+    //   而比對時會把這個候選名視為等價目標名（見 _altBaseNames 處理）。
+    if (_addedAlt.length) {
+      try {
+        console.log(`[TMDB-diag] 並行補搜次順位別名 "${_altAliasQuery}"（${_addedAlt.length} 站有回應）`);
+        for (const s of _addedAlt) {
+          const _exist = _macSearches.find(x => x && x.site === s.site);
+          if (_exist) {
+            const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
+            for (const it of (s.list || [])) {
+              const _k = it?.vod_id ?? it?.vod_name;
+              if (_k == null || _seen.has(_k)) continue;
+              _seen.add(_k);
+              _exist.list.push(it);
+            }
+          } else {
+            _macSearches.push(s);
+          }
+        }
+        _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
+      } catch (e) {
+        console.warn('[TMDB-diag] 次順位別名補搜失敗:', e?.message || e);
       }
     }
     // ★★ 跨站合併的候選池（填入上方宣告的 _pooledItems）★★
