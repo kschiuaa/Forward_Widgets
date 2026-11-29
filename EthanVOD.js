@@ -698,6 +698,73 @@ async function _readTmdbAliasCache(cacheKey) {
 }
 
 /**
+ * ★★ v127：**TMDb 別名預熱**（prewarm）★★
+ *
+ * 問題（實測 2026-11-30）：
+ *   TMDb 跨區別名的延遲是**冷啟動成本**：
+ *     /search/{type}        0.70 - 1.05s
+ *     /{type}/{id}/translations  0.83 - 0.90s
+ *   → 冷啟動 = 2 個 RTT ≈ 2.2s；命中 cache 後 = 0ms。
+ *
+ *   而「第一次搜某部片」必然是冷的 → 使用者每次搜新片都要付這 2.2s。
+ *
+ * 解法：**提前把別名拉好**，讓搜尋時 cache 已命中。
+ *
+ * ★ 為什麼預熱能省下時間（不是只是把延遲換位置）：
+ *   - 預熱是 **fire-and-forget**：不 await → 不佔用搜尋的關鍵路徑。
+ *   - 預熱在**使用者還在輸入片名**時就發出 → 到真的按下搜尋時，
+ *     TMDb 的 2 個 RTT 早就跑完了 → 搜尋時 cache 命中 → **延遲 = 0**。
+ *   - TMDb 的回應時間（~1.7s）完全被「使用者打字/捲動」的時間蓋掉。
+ *
+ * ★ 為什麼不會造成額外流量：
+ *   - 預熱用**同一個 cache key**（`_tmdbAliasKey(base, type)`）→
+ *     搜尋時的 cache 讀會直接命中 → **不會**再打一次 TMDb。
+ *   - 有 `_tmdbAliasInFlight` 去重 → 預熱與搜尋同時發生也不會重複請求。
+ *
+ * ★ 安全：
+ *   - TMDb 未啟用 / 沒 key → 直接不做事。
+ *   - 全部 try/catch → 任何失敗都不影響搜尋。
+ *   - 預熱只寫 cache，**不影響**任何搜尋結果（結果仍由搜尋時的流程決定）。
+ *
+ * @param {string} baseName 片名（不含季度標記）
+ * @param {string} type     'tv' | 'movie'
+ */
+function _prewarmTmdbAliases(baseName, type) {
+  try {
+    if (!CONFIG.TMDB?.ENABLED || !CONFIG.TMDB.API_KEY) return false;
+    const base = String(baseName || '').trim();
+    if (!base || base.length < 2) return false;
+
+    const cacheKey = _tmdbAliasKey(base, type);
+
+    // 已有 cache → 不重複預熱
+    if (_tmdbAliasCache.get(cacheKey)) return false;
+    // 已在進行中 → 不重複觸發
+    if (_tmdbAliasInFlight.has(cacheKey)) return false;
+
+    // ★ 先讀 storage（可能是上一次就寫好的）→ 有就直接填進內存，
+    //   省掉一次 TMDb 請求。
+    if (Widget?.storage?.get) {
+      _readTmdbAliasCache(cacheKey).then(stored => {
+        if (stored?.aliases?.length) {
+          _tmdbAliasCache.set(cacheKey, { aliases: stored.aliases, ts: stored.ts || Date.now() });
+        }
+      }).catch(() => {});
+    }
+
+    // ★ fire-and-forget 觸發實際查詢 → 結果寫進內存 + storage。
+    _tmdbAliasInFlight.add(cacheKey);
+    _fetchTMDBAliasesAsync(base, type, cacheKey)
+      .finally(() => _tmdbAliasInFlight.delete(cacheKey));
+
+    console.log(`[TMDB-diag] 預熱別名: "${base}" (${type})`);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
  * 同步介面：取 baseName 對應的別名陣列。
  *
  * Hot path 用法：永遠不 await，永遠不 throw，永遠立刻回傳。
@@ -2032,6 +2099,10 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   const seenIds = new Set();  let respCount = 0;
   // ★★ v124：跨型別條目（型別不符但可能是站方在用的另一個型別片名來源）。
   const crossTypeHits = [];
+  // ★★ v127：跨型別條目的**未過濾**完整清單。
+  //   用途：型別相符條目全滅時當主命中池（「毒舌大狀」靠這條路）。
+  //   與 crossTypeHits（已過相關性過濾、只當名稱來源）分開。
+  const crossTypeHitsAll = [];
   for (let i = 0; i < responses.length; i++) {
     const data = responses[i];
     if (!data?.results?.length) continue;
@@ -2088,6 +2159,52 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     //     它們的 translations 裡往往就是站方在用的另一個型別片名
     //     （電影條目 990326 的 TW/HK 名就是「毒舌大狀」）。
     //     ★ 主命中仍優先取**型別相符**的條目（避免把電影版當劇集版）。
+    //
+    // ★★ v127：**跨型別條目也要過相關性過濾** ★★
+    //
+    // 問題（實測 2026-11-30）：
+    //   TMDb 的 /search/multi 是**模糊比對**，會回傳大量只是「共享幾個字」的無關條目。
+    //   而跨型別條目原本是**無條件**收進 crossTypeHits 的（沒有任何相關性判斷）
+    //   → 它們的 translations 會被當成「跨區別名」灌進別名池。
+    //
+    //   實測污染案例：
+    //     查「陰屍路」(tv) → 3 筆跨型別電影 →
+    //       別名灌進「陰陽路12：美容屍」「殺出陰屍路」「僵尸集团」「鬼同你有緣」
+    //       → 站方各命中 20/20 筆 → **全是別的片**。
+    //     查「鬼滅之刃」(tv) → 19 筆跨型別電影 → 42 個電影版別名灌進來。
+    //     查「寒戰」(movie) → 「猎鹰与冬兵」(id=88396, pop=27.76)
+    //       → TMDb 模糊命中（共享「寒」）→ 站方命中 → 使用者拿到**無關的片**。
+    //
+    // ★ 修法：比照「同名其他條目」（_sibCands）的處理，
+    //   跨型別條目也要通過相關性門檻才收。
+    //
+    // ★★ 關鍵：門檻必須用「**扣掉 popularity 加成**」的分數 ★★
+    //
+    //   實測數據（查「鬼滅之刃」）：
+    //     「鬼灭之刃：无限城篇 第一章 猗窝座再袭」
+    //       score(含pop)=0.377  score(純字面)=0.000  sSeries=1.000
+    //   → 「含 popularity」的分數（0.377）**全部**來自熱門度加成
+    //     （字面相似度其實是 0.000）→ 用它當門檻 → 這些**另一部作品**
+    //     （電影版劇場篇）會全部通過 → 白修。
+    //
+    //   而「剝掉副標題後的系列名相似度」(sSeries=1.000) 也不能單獨當門檻：
+    //     「鬼灭之刃：无限城篇…」剝掉副標題 → 「鬼灭之刃」→ 與查詢詞完全一樣
+    //     → sSeries=1.000 → 但它是**電影版劇場篇**（另一部作品）。
+    //
+    //   → 所以跨型別條目的門檻必須是：
+    //     **純字面分**（扣 popularity）>= 門檻
+    //     **且** 系列名相似度 >= 門檻（兩個條件都要成立）
+    //   這個「AND」語意才是對的：跨型別條目存在的唯一理由是
+    //   「它的 TMDb 名跟查詢詞字面很像（只是型別不同）」。
+    //
+    // ★ 副作用與取捨：
+    //   - 跨型別條目從「全收」變成「只收字面相關的」→ 輸出**少掉不相干的片** ✅
+    //   - 「毒舌大狀」這個**必要**案例不受影響：
+    //     TMDb 條目是 movie/990326「毒舌律师」，查詢詞是「毒舌大狀」
+    //     → 純字面分低 → 在這裡被排除。
+    //     ★ 但那個案例走的是**另一條路徑**：型別相符條目全滅時，
+    //       crossTypeHits 會當主命中池（primaryPool）→ 仍會被用。
+    //     → 這裡排除的是「**主命中之外的跨型別雜訊**」，不影響它。
     const crossTypeHitsLocal = [];
     for (const data of multiResponses) {
       if (!data?.results?.length) continue;
@@ -2106,6 +2223,48 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
         merged.push(r);
       }
     }
+    const _crossTypeRejected = [];
+    const _crossTypeKept = [];
+    // ★ bareQuery 在本檔案較下方（~2494）才定義 → 這裡不能直接用（TDZ）。
+    //   自行算一份：剝掉季度標記的查詢詞（本檔案 _pickBestTmdbHit 的同一做法）。
+    const _crossTypeBareQuery = _stripSeasonSuffix(String(qRaw || '').trim());
+    for (const r of crossTypeHitsLocal) {
+      const _nm = String(r?.name || r?.title || '').trim();
+      // 純字面分（扣掉 popularity 加成）→ 排除「靠熱門度撐分」的無關條目
+      const _pure = _tmdbHitMatchScoreWithoutPop(qRaw, r);
+      // 系列名相似度（剝掉副標題/序號後）→ 確認是同一系列
+      const _sSeries = _nm
+        ? calculateStringSimilarity(
+            normalizeForMatching(_crossTypeBareQuery),
+            normalizeForMatching(_stripSeriesNumberFromTitle(_nm))
+          )
+        : 0;
+      // ★ 純字面分 >= 0.34（跟 v125.3 的「字面很像」門檻一致）
+      //   且 系列名相似度 >= 0.34 → 兩個條件都成立才收。
+      if (_pure < 0.34 || _sSeries < 0.34) {
+        _crossTypeRejected.push(`${r.media_type}/${r.id}"${_nm}"`);
+        continue;
+      }
+      _crossTypeKept.push(r);
+    }
+    if (_crossTypeRejected.length) {
+      console.log(`[TMDB-diag] 跨型別條目相關性不足，已排除 ${_crossTypeRejected.length} 筆: ${_crossTypeRejected.join(', ')}`);
+    }
+    // ★★ 關鍵：分兩個池子 ★★
+    //
+    //   ① _crossTypeKept（過濾後）→ 當「**名稱來源**」用
+    //      這是跨型別條目在正常情況下的唯一用途：
+    //      它的 translations 裡往往有站方在用的另一型別片名。
+    //      → 這裡必須嚴格過濾，否則無關條目的名稱會灌進別名池。
+    //
+    //   ② _crossTypeAll（未過濾）→ 當「**主命中池**」用
+    //      這是「型別相符條目全滅」時的唯一出路（「毒舌大狀」靠這條路）。
+    //      ★ 這條路徑本來就有嚴格過濾（v125.3 的改名實據檢查 +
+    //        tryExpand 的 isSmartSeriesMatch）→ 不需要這裡再過濾。
+    //      ★ 所以兩個池子分開，兩種用途各自用對的門檻。
+    const _crossTypeAll = crossTypeHitsLocal.slice();
+    crossTypeHitsLocal.length = 0;
+    crossTypeHitsLocal.push(..._crossTypeKept);
     if (merged.length) {
       console.log(`[TMDB-diag] /search/multi 補到 ${merged.length} 筆（型別=${wantType}）`);
     }
@@ -2114,6 +2273,8 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       console.log(`[TMDB-diag] /search/multi 另有 ${crossTypeHitsLocal.length} 筆跨型別條目（只取名稱）: ` +
         crossTypeHitsLocal.map(r => `${r.media_type}/${r.id}"${r.title || r.name}"`).join(', '));
     }
+    // ★ 保留「未過濾」的完整跨型別清單 → 供型別相符條目全滅時當主命中池。
+    crossTypeHitsAll.push(..._crossTypeAll);
   }
 
   // ★★ v125.2：完整片名 0 命中且帶 arc 副標題 → 補搜「主片名」 ★★
@@ -2123,7 +2284,7 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //   → 取得站方在用的簡體名「多罗罗」→ 站方命中 ✅
   //
   // ★ 只在「前兩種搜尋都 0 命中」時才補打 → 正常情況請求數不變。
-  if (!merged.length && !crossTypeHits.length && _hasArcSubtitle && _baseOnly) {
+  if (!merged.length && !crossTypeHitsAll.length && _hasArcSubtitle && _baseOnly) {
     const _baseQueries = [...new Set([_baseOnly, convertChinese(_baseOnly, false)].filter(Boolean))];
     console.log(`[TMDB-diag] 完整片名 0 命中，改用主片名 "${_baseOnly}" 補搜`);
     const _baseFetches = _baseQueries.map(q => {
@@ -2161,14 +2322,14 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //
   // ★ 跨型別條目的別名仍會經過 tryExpand 的嚴格過濾，
   //   且比對時用的是**站方實際片名** → 不會把電影版誤當劇集版。
-  const primaryPool = merged.length ? merged : crossTypeHits;
+  const primaryPool = merged.length ? merged : crossTypeHitsAll;
   if (!primaryPool.length) {
     console.log(`[TMDB-diag] "${baseName}" 無搜尋結果（試過 ${queries.length} 個變體 + multi` +
       `${_hasArcSubtitle ? ' + 主片名' : ''}）`);
     return;
   }
-  if (!merged.length && crossTypeHits.length) {
-    console.log(`[TMDB-diag] 型別相符條目為 0，改用 ${crossTypeHits.length} 筆跨型別條目當名稱來源`);
+  if (!merged.length && crossTypeHitsAll.length) {
+    console.log(`[TMDB-diag] 型別相符條目為 0，改用 ${crossTypeHitsAll.length} 筆跨型別條目當名稱來源`);
   }
   console.log(`[TMDB-diag] 合併後候選 ${primaryPool.length} 筆（來自 ${respCount}/${responses.length} 個回應）`);
 
@@ -4208,7 +4369,48 @@ const CONFIG = {
   //   v125.5 的「非阻塞別名」讓次順位別名（wave 3）有機會生效 →
   //   「乘風破浪的姐姐」的結果從 3 筆變成 100 筆（舊 cache 裡是 3 筆）。
   //   → 清掉舊 cache 讓使用者拿到新結果。
-  WIDGET_VERSION: 124,
+  //
+  // ★★★ v125.7（2026-11-30）：修正「續作前作混入」與 TMDB 設定語意 ★★★
+  //   (1) 「銀翼殺手2099」的 1982 年前作會混進結果（3/15 筆）
+  //       → 未來年份不再跳過年份硬過濾，改用「差距 ≤ 2 年」
+  //         （filterByTargetVersion / matchesTargetVersion）
+  //   (2) 查詢詞有「區辨數字」但候選沒有且骨架相同 → 判為前作排除
+  //       （_isMissingDistinguishingNumber / title_prequel_conflict）
+  //   (3) 設定頁清空 tmdbApiKey 現在真的會關閉 TMDB（原本會沿用內建 key）
+  //   → 舊 cache 裡存著含前作的結果 → 必須清掉。
+  //
+  // ★★★ v126（2026-11-30）：精簡設定頁 —— 移除三個重複的簽名站設定 ★★★
+  //   使用者回報：「設定頁面裏面有單獨按鈕是否開啟簽名型站…我覺得裏面有些是不必要的」
+  //   (1) 移除「簽名型站(金牌影視等)」總開關（jpyyEnabled）
+  //       → 已由「站點開關・金牌影視」/「站點開關・AGE動漫」逐站取代。
+  //         總開關只是多一層開關，卻讓設定頁看起來「要開總開關才生效」→ 誤導。
+  //   (2) 移除「簽名型站 同時查詢站數」（adapterSiteLimit）
+  //       → 站數本來就由上面兩個逐站開關決定（都開=2、只開一個=1、都關=0）。
+  //         舊版兩者可能互相矛盾（站數=1 但兩站都開 → 靜默少查一站）。
+  //   (3) 移除「簽名型站 除錯日誌」（adapterDebug）
+  //       → 站關掉就沒有簽名站可查，沒有東西可除錯 → 死設定。
+  //         改為「只要有簽名站啟用就自動開 adapter 除錯日誌」。
+  //   ★ 快取 key 早已含站點開關簽名（_siteSelectionTag）→ 切換站點仍會正確失效。
+  //   ★ 保留「簽名型來源走不走廣告過濾」——那是過濾策略，不是開關。
+  //
+  // ★★★ v127（2026-11-30）：修正跨型別別名污染 + TMDb 別名預熱 ★★★
+  //   (1) **跨型別條目加相關性過濾**（方向一：別名正確性）
+  //       TMDb 的 /search/multi 是模糊比對 → 會回傳大量只共享幾個字的無關條目，
+  //       而跨型別條目原本**無條件**收進別名池 → 它們的 translations 變成別名灌進來。
+  //       實測污染（站方各命中 20/20 筆，全是別的片）：
+  //         查「陰屍路」→ 灌進「陰陽路12：美容屍」「殺出陰屍路」「僵尸集团」
+  //         查「鬼滅之刃」→ 灌進 42 個電影版劇場篇別名
+  //         查「寒戰」→ 灌進「猎鹰与冬兵」（共享「寒」）
+  //       修法：跨型別條目必須**純字面分 >= 0.34 且 系列名相似度 >= 0.34**
+  //       （用扣掉 popularity 的分數 → 不讓熱門度撐分蒙混過關）。
+  //       「毒舌大狀」那條必要路徑改走未過濾的清單 → 不受影響。
+  //   (2) **TMDb 別名預熱**（方向三：消除 ~900ms 冷啟動延遲）
+  //       實測 TMDb 冷啟動 = 2 個 RTT ≈ 2.2s（/search ~0.9s + /translations ~0.9s）。
+  //       預熱：在更早的時機（loadDetail / loadResource）fire-and-forget 拉好別名
+  //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
+  //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
+  //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
+  WIDGET_VERSION: 127,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4262,9 +4464,15 @@ const CONFIG = {
   // 與 RESOURCE_SITES（MacCMS）完全並行的第二條來源管線。兩者互不影響：
   // adapter 掛掉只是少一個來源，MacCMS 結果照常回傳。
   ADAPTERS: {
-    // 主開關。globalParams.jpyyEnabled 為 'disabled' 時完全跳過。
+    // ★ v125：程式層的最終總開關（設定頁已無對應選項）。
+    //   使用者要停用簽名站，請用設定頁的「站點開關・金牌影視」/
+    //   「站點開關・AGE動漫」逐站關閉 —— 兩站都關時 _adapterIsEnabled
+    //   會回傳 false，整條管線直接跳過。
+    //   這個常數留著是為了「改程式碼強制停用」與防呆。
     ENABLED: true,
     // DEBUG: true 會在 console 印 adapter 的搜尋耗時與命中數。
+    // ★ v125：不再由設定頁控制 —— 只要有簽名站被啟用，
+    //   _adapterActiveSites 就會把它打開（日誌跟著站點開關走）。
     DEBUG: false,
     // 每個站最多處理幾筆搜尋結果。
     // 理由：簽名站一筆結果要 2 次請求（詳情頁 + 換 URL），12 筆就是 24 次；
@@ -4599,7 +4807,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.1.2",
+  version: "2.1.3",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -4682,7 +4890,7 @@ WidgetMetadata = {
       value: "enabled"
     },
     {
-      // 簽名型站每站開關（與下方 jpyyEnabled 總開關疊加：總開關關掉則兩站全停）。
+      // 簽名型站每站開關。兩個都關 → 整條簽名站管線不跑。
       name: "siteJpyy",
       title: "站點開關・金牌影視",
       type: "enumeration",
@@ -4804,55 +5012,30 @@ WidgetMetadata = {
       name: "tmdbApiKey",
       title: "TMDB API Key",
       type: "input",
-      description: "留空即可\n一般人不用申請\n有 Key 才填",
+      description: "留空 = 關閉 TMDB 跨地區別名\n一般人不用申請\n有 Key 才填",
       value: ""
     },
     {
-      // 簽名型站（金牌影視等）adapter 開關。
+      // ★★ v125：移除三個重複的設定項 ★★
       //
-      // 與上方「自訂源設定」（MacCMS）是兩條完全獨立的管線：
-      // 這裡停用只影響簽名站，MacCMS 來源照常運作；反之亦然。
+      // 1. 「簽名型站(金牌影視等)」總開關（jpyyEnabled）
+      //    → 已由上方「站點開關・金牌影視」/「站點開關・AGE動漫」取代。
+      //      兩個站的開關本來就是逐站控制，總開關只是多一層開關，
+      //      卻讓設定頁看起來像「要開總開關才會生效」→ 誤導使用者。
       //
-      // 停用的時機：站方改版造成簽名失效（搜尋結果恆為空）時，先關這裡
-      // 讓 widget 回到純 MacCMS 行為，不必改程式碼。
-      name: "jpyyEnabled",
-      title: "簽名型站(金牌影視等)",
-      type: "enumeration",
-      description: "預設啟用\n站方壞掉才需要關",
-      enumOptions: [
-        { title: "啟用", value: "enabled" },
-        { title: "停用", value: "disabled" }
-      ],
-      value: "enabled"
-    },
-    {
-      // 簽名站搜尋時，同時查詢的站數上限（防止新增太多站拖慢首屏）。
-      // 每個簽名站首屏固定 3 次請求，這個值直接決定額外請求量。
-      name: "adapterSiteLimit",
-      title: "簽名型站 同時查詢站數",
-      type: "enumeration",
-      description: "預設 2 站\n想更快可選 1 站",
-      // 預設 2：目前有兩個站（金牌影視 = 綜合內容、AGE動漫 = 動畫）。
-      // 兩者內容不重疊 —— AGE 只有動畫，動漫番這類查詢金牌影視多半零命中，
-      // 反過來劇集 AGE 也是零命中。一起開的實際效益高於其 6 次請求的成本。
-      // 想省流量可以選「只查金牌影視」（此時只查第一個站）。
-      enumOptions: [
-        { title: "只查金牌影視 (1站,更快)", value: "1" },
-        { title: "金牌影視 + AGE動漫 (2站,推薦)", value: "2" }
-      ],
-      value: "2"
-    },
-    {
-      // adapter 詳細日誌。除錯用（站方改版時需要看簽名是否過關）。
-      name: "adapterDebug",
-      title: "簽名型站 除錯日誌",
-      type: "enumeration",
-      description: "預設關閉\n除錯才開",
-      enumOptions: [
-        { title: "關閉", value: "disabled" },
-        { title: "開啟", value: "enabled" }
-      ],
-      value: "disabled"
+      // 2. 「簽名型站 同時查詢站數」（adapterSiteLimit）
+      //    → 站數本來就是由上面兩個逐站開關決定：
+      //      兩個都開 = 查 2 站；只開一個 = 查 1 站；都關 = 0 站。
+      //      再給一個「同時查詢站數」的下拉選單，等於同一件事有兩個來源，
+      //      且兩者可能互相矛盾（站數=1 但兩站都開 → 靜默少查一站）。
+      //
+      // 3. 「簽名型站 除錯日誌」（adapterDebug）
+      //    → 除錯日誌本來就該跟著「有沒有開那個站」走：
+      //      站關掉就沒有簽名站可查，自然也沒東西可除錯。
+      //      開著除錯日誌卻把所有簽名站關掉 → 沒有任何輸出，是死設定。
+      //
+      // ★ 保留的「簽名型來源走不走廣告過濾」是**另一件事**（過濾策略，
+      //   不是開關），不受本次變更影響。
     }
   ],
   modules: [
@@ -5273,6 +5456,112 @@ function _stripTrailingVersionYear(text) {
     return s; // 年份是片名的一部分 → 保留
   }
   return s.replace(/(?:19|20)\d{2}\s*$/, '');
+}
+
+/**
+ * ★★ v125.7：片名裡的「區辨數字」★★
+ *
+ * 問題（實測 2026-11-30，讀 REX 的真實 widget storage 發現）：
+ *   使用者查「銀翼殺手2099」（繁體中介 + 跨區別名開啟）
+ *     → TMDB /translations 只有 HK/TW（都是繁體「銀翼殺手2099」），
+ *       沒有 CN 簡體 → v125.6 從繁體標題**自動推導**出「银翼杀手2099」
+ *     → 站方搜「银翼杀手2099」→ **同時回傳兩部不同的片**：
+ *         「银翼杀手2099」(2026 續作) ✓ 正確
+ *         「银翼杀手」     (2022 原版) ✗ 錯的
+ *     → 15 筆結果裡有 3 筆是 2022 版 → 使用者拿到錯片。
+ *
+ * 根因：`_embeddedTitleYear` 的 `title_year_conflict` 檢查需要
+ *   **雙方都有內嵌年份**才會啟用：
+ *     target「銀翼殺手2099」→ 內嵌年 = 2099
+ *     candidate「银翼杀手」  → 內嵌年 = null
+ *   → 單邊有 → 檢查不觸發 → **錯片漏放**。
+ *
+ * ★ 為什麼不能放寬成「單邊有年份就擋」？
+ *   「仁醫2009」vs「仁醫」→ 對方沒年份 → 應該放行（版本機制處理）。
+ *   → 必須區分「**區辨性**數字」與「**版本標記**年份」。
+ *
+ * ★ 判準（v125.7）：片名尾端的數字，若長度 ≥ 3（2099 / 1999 / 3000…）
+ *   → 這是**區辨性標記**（續作代號）。
+ *   2 位數字（99 / 02）是序號，由既有的 sequel 機制處理 → 不碰。
+ *
+ * @param {string} name 片名
+ * @returns {number[]} 片名裡的區辨性數字（可能不只一個）
+ */
+function _titleDistinguishingNumbers(name) {
+  const s = String(name ?? '').trim();
+  if (!s) return [];
+  const out = [];
+  // 只取長度 ≥ 3 的數字（2099 / 1999 / 3000…）
+  const re = /(\d{3,4})/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const n = parseInt(m[0], 10);
+    if (!Number.isFinite(n)) continue;
+    if (n < 100) continue;
+    // 純 4 位數且 < 1900 → 不像年份也不像序號 → 跳過
+    if (m[0].length === 4 && n < 1900) continue;
+    out.push(n);
+  }
+  return out;
+}
+
+/**
+ * ★★ v125.7：判斷候選是否為「查詢詞的前作/舊版」（區辨數字缺失）★★
+ *
+ * @param {string} targetRaw  查詢詞（使用者輸入／TMDB 命中條目名）
+ * @param {string} candRaw    站方回傳的片名
+ * @returns {boolean} true = 候選是錯的（前作／舊版），應排除
+ */
+function _isMissingDistinguishingNumber(targetRaw, candRaw) {
+  try {
+    const t = String(targetRaw ?? '').trim();
+    const c = String(candRaw ?? '').trim();
+    if (!t || !c) return false;
+
+    const tNums = _titleDistinguishingNumbers(t);
+    if (!tNums.length) return false;
+
+    // 候選也有其中一個數字 → 不是舊版（可能是不同作品，但交給年份衝突機制）
+    const cNums = _titleDistinguishingNumbers(c);
+    for (const n of tNums) {
+      if (cNums.includes(n)) return false;
+    }
+
+    // ★ 只有「未來年份」才當成片名的一部分（必然是續作代號）
+    //   過去年份（2009）可能是版本標記 → 不擋，避免誤傷「仁醫2009」。
+    const thisYear = new Date().getFullYear();
+    const futureNums = tNums.filter(n => n > thisYear + 2);
+    if (!futureNums.length) return false;
+
+    // ★ 骨架比對：去掉所有數字與標點後，兩邊（繁→簡正規化）必須相同。
+    //   這樣才能確認「候選就是 target 的前作」而不是另一部無關的片。
+    //
+    // ★★ 坑：JS 的 \W 只認 ASCII → 中文字元全部被當成「非字元」刪掉，
+    //   骨架會變成空字串（實測「银翼杀手」→ replace(/[\d\W_]+/g,'') → ''）。
+    //   → 必須用 Unicode 屬性 escape 明確處理：
+    //     · 先刪掉「非文字非數字」（標點、空白、符號）
+    //     · 再刪掉數字（「2099」是區辨標記，不是骨架的一部分）
+    const skeleton = (x) => {
+      let v = String(x ?? '');
+      try { v = convertChinese(v, false); } catch {}
+      // 去掉標點/空白/符號（保留文字與數字）→ 再去掉數字
+      return v.replace(/[^\p{L}\p{N}]+/gu, '').replace(/\p{N}+/gu, '');
+    };
+    const ts = skeleton(t);
+    const cs = skeleton(c);
+    if (!ts || !cs) return false;
+    // ★ 用「前綴」而非「完全相等」：
+    //   站方片名常帶附加資訊（「银翼杀手 🌐︎ 國語」「银翼杀手 第06集」）
+    //   → 骨架 = 「银翼杀手國語」，與 target 的「银翼杀手」不是完全相等
+    //   → 但只要候選骨架**以 target 骨架開頭** → 仍是同一部片的前作 ✓
+    //   → 反過來（target 是候選的前綴）不行：那是候選比較完整，不確定。
+    if (!cs.startsWith(ts)) return false;
+
+    // ★ 骨架相同 + target 有未來年份 + candidate 沒有 → 確實是前作
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 /**
@@ -7319,6 +7608,34 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
       match: false, type: 'title_year_conflict', score: 0,
       similarity, seasonMatch: false,
       targetYear: _tEmbedYear, candidateYear: _cEmbedYear,
+      candidateRaw: candidateInfo.rawName,
+      confidence: 0
+    };
+  }
+
+  // ★★ v125.7：查詢詞有「區辨數字」但候選沒有 → 候選是**前作/舊版** ★★
+  //
+  // 實測（2026-11-30，讀 REX 真實 widget storage 發現）：
+  //   查「銀翼殺手2099」→ 別名「银翼杀手2099」送給站方
+  //   → 站方回傳「银翼杀手」(2022 原版) **與**「银翼杀手2099」(2026 續作)
+  //   → 兩者骨架相同（「銀翼殺手」），相似度極高 → **2022 版混進結果**
+  //   → 使用者看到 15 筆，其中 3 筆是錯的片。
+  //
+  // ★ 為什麼上面的 title_year_conflict 救不了：
+  //   它要求**雙方都有內嵌年份**：
+  //     target「銀翼殺手2099」→ 2099
+  //     candidate「银翼杀手」  → null  ← 單邊 → 不觸發 → 漏放
+  //
+  // ★ 這道閘門只擋「明確是前作」的情況（見 _isMissingDistinguishingNumber）：
+  //   · 候選骨架 == 查詢詞骨架（去掉數字後完全相同）
+  //   · 查詢詞的區辨數字是**未來年份**（> 今年+2）→ 必然是片名的一部分
+  //     （版本標記是過去的發行年，不會是未來年份）
+  //   → 「銀翼殺手2099」vs「银翼杀手」→ 擋 ✓
+  //   → 「仁醫2009」vs「仁醫」        → 2009 是過去 → 不擋 ✓（不誤傷）
+  if (_isMissingDistinguishingNumber(targetInfo.rawName || '', candidateInfo.rawName || '')) {
+    return {
+      match: false, type: 'title_prequel_conflict', score: 0,
+      similarity, seasonMatch: false,
       candidateRaw: candidateInfo.rawName,
       confidence: 0
     };
@@ -15723,12 +16040,27 @@ function _adapterGp(name, fallback = '') {
   }
 }
 
-/** adapter 整體是否啟用。預設啟用；站方改版失效時可從設定關掉。 */
+/**
+ * adapter 整體是否啟用。
+ *
+ * ★★ v125：不再讀「簽名型站總開關」（jpyyEnabled）—— 該設定項已移除，
+ *   因為它與「站點開關・金牌影視」/「站點開關・AGE動漫」重複。
+ *
+ *   新的語意：**有任一簽名站被啟用就算啟用**。
+ *   兩站都關 → 整條 adapter 管線不跑（省下全部請求）。
+ *   開一站 → 只查那一站。
+ *
+ *   為什麼要保留這個判斷而不是直接看站數：
+ *   _adapterActiveSites 已經會回傳空陣列，但呼叫端若照樣建立 task，
+ *   仍會多走一次 Promise.allSettled 的排組（雖然不發任何請求）。
+ *   在此直接判斷「一個站都沒有 → 不啟用」→ 完全跳過這條管線，最乾淨。
+ */
 function _adapterIsEnabled(params) {
   if (CONFIG.ADAPTERS?.ENABLED === false) return false;
-  const p = params?.jpyyEnabled;
-  const setting = (p != null && p !== '') ? p : _adapterGp('jpyyEnabled', 'enabled');
-  return setting === 'enabled';
+  // ★ 逐站開關：任一站啟用即啟用（與 _adapterActiveSites 用同一套讀值邏輯）。
+  return ADAPTER_SITES.some(s =>
+    _siteSwitch(ADAPTER_SITE_SWITCH[s.id], params) === 'enabled'
+  );
 }
 
 // ---------- 每站開關（等同多選） ----------
@@ -15794,24 +16126,38 @@ function _filterResultsBySiteSelection(arr, params) {
 /**
  * 選取本次要查詢的簽名型站。
  *
- * adapterSiteLimit 限制同時查詢幾站 —— 每站首屏固定 3 次請求，
- * 這個值直接決定額外請求量。新增站點後可調高。
+ * ★★ v125：移除「同時查詢站數」（adapterSiteLimit）★·
  *
- * 嚴格驗證：只接受 "1" 或 "2"。其他值（舊版 input 欄位遺留的字串、
- * 空字串、Forward 沒存進的 "0"、使用者亂打的 "5"）一律退回預設 2。
- * 理由：把站點收斂到 1 雖然省請求但少了 AGE 的動畫內容，使用者主動
- * 改成 1 是有意識的決定；退回 2 不會「少給東西」。反之若把 2 退回 1
- * 是誤刪 AGE，使用者會看到動漫查不到。
+ *   站數完全由「站點開關・金牌影視」/「站點開關・AGE動漫」決定：
+ *     · 兩個都開 → 查 2 站
+ *     · 只開一個 → 查 1 站
+ *     · 兩個都關 → 0 站（_adapterIsEnabled 直接擋掉整條管線）
+ *
+ *   舊版有兩個問題：
+ *     (1) 同一件事兩個來源，且可能互相矛盾 ——
+ *         站數=1 但兩站都開 → 靜默只查一個，使用者以為兩站都查了。
+ *     (2) 舊版「站數=1」是「只查金牌影視」而非「只查開啟的那個」——
+ *         關掉金牌、留 AGE 時，limit=1 反而會把 AGE 砍掉（已修，但概念仍混淆）。
+ *
+ * ★ 除錯日誌（adapterDebug）也一併移除：
+ *   站關掉就沒有簽名站可查 → 沒有東西可除錯 → 死設定。
+ *   除錯時直接開啟要觀察的那個站即可。
+ *
+ * ★★ v125：除錯日誌改成「跟著站點開關走」 ★★
+ *   只要有簽名站被啟用 → CONFIG.ADAPTERS.DEBUG = true。
+ *   理由（使用者訴求）：
+ *     「開啟簽名型站除錯日誌肯定是如此開啟的，所以不需要選擇了」
+ *   → 開了簽名站就是要看它的行為，日誌本來就該跟著開。
+ *     而站全關時沒有簽名站可跑 → 不會有任何日誌輸出 → 也不需要開關。
+ *   ★ 這些日誌只在 adapter 內部（[adapter:xxx] 前綴），不影響 MacCMS 來源。
  */
 function _adapterActiveSites(params) {
-  const raw = (params?.adapterSiteLimit != null && String(params.adapterSiteLimit).trim() !== '')
-    ? String(params.adapterSiteLimit).trim() : _adapterGp('adapterSiteLimit', '2');
-  const n = (raw === '1' || raw === '2') ? parseInt(raw, 10) : 2;
-  const debug = _adapterGp('adapterDebug', 'disabled') === 'enabled';
-  if (debug) CONFIG.ADAPTERS.DEBUG = true;
-  // 先按每站開關過濾，再套站數上限：關掉金牌只留 AGE 時 limit=1 仍能查到 AGE。
-  const enabled = ADAPTER_SITES.filter(s => _siteSwitch(ADAPTER_SITE_SWITCH[s.id], params) === 'enabled');
-  return enabled.slice(0, n);
+  const enabled = ADAPTER_SITES.filter(s =>
+    _siteSwitch(ADAPTER_SITE_SWITCH[s.id], params) === 'enabled'
+  );
+  // ★ 開著簽名站就開除錯日誌（站全關時不會有任何輸出，開關無意義）。
+  if (enabled.length > 0) CONFIG.ADAPTERS.DEBUG = true;
+  return enabled;
 }
 
 const WIDGET_VERSION_KEY = 'vod_widget_version';
@@ -17406,9 +17752,23 @@ class SmartSearchExecutor {
     //   《請回答1988》是韓劇（2015 首播），片名裡的 1988 是片名的一部分。
     //   拿 1988 去比 vod_year（2015）→ 每一筆都被殺 → 0 筆。
     //   → 內嵌年份時不做事後版本硬過濾（理由見 filterByTargetVersion）。
-    if (_embeddedTitleYear(this.targetInfo.rawName || '') != null) return true;
-    const candYear = resource._year;
+    //
+    // ★★★ v125.7（修正）：**未來年份**例外 ★★★
+    //   「銀翼殺手2099」的「2099」是**續作代號**（未來年份），不是發行年
+    //   → 不能跳過過濾（否則 1982 年的前作會第一時間出現在列表裡）
+    //   → 改用「差距 ≤ 2 年」的寬鬆判定（理由見 filterByTargetVersion）。
+    const _embedYr = _embeddedTitleYear(this.targetInfo.rawName || '');
+    const _thisYr = new Date().getFullYear();
+    const _embedIsFuture = _embedYr != null && _embedYr > _thisYr + 2;
+    if (_embedYr != null && !_embedIsFuture) return true;
+    const candYear = resource._year ?? resource.year;
     if (!candYear) return true;
+    if (_embedIsFuture) {
+      const cy = parseInt(String(candYear), 10);
+      const wy = parseInt(String(this.targetInfo.year), 10);
+      if (!Number.isFinite(cy) || !Number.isFinite(wy)) return true;
+      return Math.abs(cy - wy) <= 2;
+    }
     return String(candYear) === String(this.targetInfo.year);
   }
 
@@ -18943,12 +19303,59 @@ async function loadResource(params, onStreamResult = null) {
     : gpValue('tmdbAliasEnabled', 'enabled');
   CONFIG.TMDB.ENABLED = (tmdbEnabledParam === 'enabled');
 
-  const tmdbKeyParam = (typeof params.tmdbApiKey === 'string' && params.tmdbApiKey.trim())
-    ? params.tmdbApiKey.trim()
-    : gpValue('tmdbApiKey', '');
-  if (tmdbKeyParam) {
-    CONFIG.TMDB.API_KEY = tmdbKeyParam;
+  // ★★★ v125.7（修正）：TMDB API Key 的三層 fallback 語意 ★★★
+  //
+  // 實測（2026-11-30，讀 REX 真實設定發現）：
+  //   設定頁的 `tmdbApiKey` 欄位是**空的**，而舊邏輯是：
+  //     const tmdbKeyParam = params.tmdbApiKey?.trim() ? params... : gpValue('tmdbApiKey','');
+  //     if (tmdbKeyParam) { CONFIG.TMDB.API_KEY = tmdbKeyParam; }
+  //   → 「空值」被當成「沒設定」→ **不覆蓋** → 沿用程式碼內建的公開 key
+  //     `5b94aeac2dd79948ee38c0894134786d`。
+  //
+  // ★ 問題：使用者在設定頁「清空」這個欄位，直覺是「不要用 TMDB」，
+  //   實際上卻**繼續**在用 TMDB（而且用的是程式碼裡硬寫的公開 key，
+  //   可能已被 rate limit）→ 設定與實際行為不一致，難以診斷。
+  //
+  // ★ 修正：把「欄位有值」與「欄位被明確清空」區分開來：
+  //   · params 層有值            → 用 params（最高優先）
+  //   · params 層是空字串        → 視為「明確清空」→ 停用 TMDB
+  //   · params 層未帶（undefined）→ 往 globalParams 找
+  //   · globalParams 有值        → 用它
+  //   · globalParams 是空字串    → 視為「明確清空」→ 停用 TMDB
+  //   · globalParams 未設定      → 用程式碼內建的預設 key（維持舊行為）
+  const _tmdbKeyFromParams = (typeof params.tmdbApiKey === 'string')
+    ? params.tmdbApiKey.trim() : null;   // null = 未帶；'' = 明確清空
+  // ★ 這裡不能用 gpValue：它把「空字串」當成「沒設定」而回傳 fallback，
+  //   會讓「明確清空」跟「未設定」分不出來 → 直接讀 globalParams。
+  let _tmdbGpKey = null;   // null = 未設定；'' = 明確清空
+  try {
+    const _hit = (WidgetMetadata.globalParams || []).find(p => p.name === 'tmdbApiKey');
+    if (_hit && _hit.value != null) _tmdbGpKey = String(_hit.value).trim();
+  } catch (e) {
+    _tmdbGpKey = null;
   }
+
+  let _tmdbKeyFinal = null;
+  let _tmdbKeySource = 'builtin';
+  if (_tmdbKeyFromParams != null) {
+    if (_tmdbKeyFromParams) { _tmdbKeyFinal = _tmdbKeyFromParams; _tmdbKeySource = 'params'; }
+    else { _tmdbKeyFinal = null; _tmdbKeySource = 'params-cleared'; }
+  } else if (_tmdbGpKey != null) {
+    if (_tmdbGpKey) { _tmdbKeyFinal = _tmdbGpKey; _tmdbKeySource = 'globalParams'; }
+    else { _tmdbKeyFinal = null; _tmdbKeySource = 'globalParams-cleared'; }
+  } else {
+    _tmdbKeyFinal = CONFIG.TMDB.API_KEY;   // 程式碼內建預設
+    _tmdbKeySource = 'builtin';
+  }
+
+  if (_tmdbKeyFinal) {
+    CONFIG.TMDB.API_KEY = _tmdbKeyFinal;
+  }
+  // ★ 明確清空 → 關掉 TMDB 別名功能（避免「設定說不要，實際卻在用」）
+  if (!_tmdbKeyFinal) {
+    CONFIG.TMDB.ENABLED = false;
+  }
+  console.log(`[TMDB-diag] API Key 來源=${_tmdbKeySource}，別名功能=${CONFIG.TMDB.ENABLED ? '開啟' : '關閉'}`);
 
   // 診斷：把三層 fallback 的實際結果全部印出來。
   //
@@ -19035,6 +19442,27 @@ async function loadResource(params, onStreamResult = null) {
   if (type === 'tv' || type === 'movie' || type === 'variety') {
     targetInfo.type = type;
   }
+  // ★★ v127：**TMDb 別名預熱** ★★
+  //
+  // 這裡的搜尋流程（v125.5 起的非阻塞架構）已經把 TMDb 與站方搜尋**並行**了
+  //   → 使用者體感延遲 = max(TMDb, 站方) ≈ 2.2s（TMDb 較慢時）。
+  //
+  // ★ 預熱把這個 2.2s 變成 0：
+  //   在**更早的時機**（loadDetail / 詳情頁載入）就 fire-and-forget 拉好別名
+  //   → 到這裡搜尋時 cache 已命中 → TMDb 瞬間回應 → 只剩站方的時間。
+  //
+  // ★ 這裡仍預熱一次（冪等）：
+  //   - cache 已有 → 直接跳過（不重複請求）
+  //   - 正在 in-flight → 跳過（不重複請求）
+  //   - 都沒有 → 發出（此時才真的需要）
+  //
+  // ★ 為什麼在這裡也要放（不能只靠 loadDetail）：
+  //   REX 有多條搜尋入口（loadResource 直接被呼叫的情況、
+  //   performSmartSearch / performBatchSearch 的獨立路徑），
+  //   不保證一定經過 loadDetail → 每個入口都放一次最保險。
+  try {
+    _prewarmTmdbAliases(_stripSeasonSuffix(String(targetInfo.baseName || '').trim()), type);
+  } catch (e) { /* 預熱失敗不影響搜尋 */ }
   // ★ Zen 式季數接收：params.season 優先（純數字/S2/Season 2/中文數字），
   //   片名次之，保證永遠有效數字。舊寫法見 resolveRexSeason 註解。
   let targetSeason = resolveRexSeason(season, seriesName, targetInfo.seasonNumber);
@@ -21379,8 +21807,56 @@ function filterByTargetVersion(results, targetInfo) {
   // ★ 判準見 _embeddedTitleYear：年份前面是文字 → 是片名的一部分
   //   → 不能當發行年份用 → 跳過整個年份硬過濾。
   //   「仁醫 2009」「仁醫（2009）」「追龍2017」→ 年份是版本標記 → 照舊過濾。
-  if (targetInfo.year && _embeddedTitleYear(targetInfo.rawName || '') != null) {
+  //
+  // ★★★ v125.7（修正）：**未來年份**例外 ★★★
+  //
+  // 實測（2026-11-30，讀 REX 真實 widget storage 發現）：
+  //   查「銀翼殺手2099」→ 別名「银翼杀手2099」送給站方
+  //   → 站方回傳 15 筆，其中 **3 筆是 1982 年的《銀翼殺手》**（前作）
+  //     （vod_year = 1982，其餘 12 筆正確的都是 2026）
+  //   → 根因：「2099」是**片名的一部分**（續作代號），
+  //     所以 _embeddedTitleYear 回 2099 → 整個年份硬過濾被跳過
+  //     → 1982 的前作長驅直入。
+  //
+  // ★ 為什麼未來年份要例外：
+  //   版本標記年份（"仁醫 2009"）是**過去**的發行年 → 拿來比 vod_year 合理。
+  //   續作代號（"銀翼殺手2099"）是**未來**的虛構年份 → 它絕不是發行年
+  //   → 拿它比 vod_year 只會殺光所有正確結果（正確結果的 vod_year 是 2026）。
+  //   → 未來年份時，**不能**用 targetInfo.year 當硬條件，
+  //     但**應該**把「明顯不同年份」的候選擋掉。
+  const _embedYr = _embeddedTitleYear(targetInfo.rawName || '');
+  const _thisYr = new Date().getFullYear();
+  const _embedIsFuture = _embedYr != null && _embedYr > _thisYr + 2;
+  if (targetInfo.year && _embedYr != null && !_embedIsFuture) {
     return results;
+  }
+
+  // ★★★ v125.7：未來年份（續作代號）→ 擋掉「明顯是前作」的候選 ★★★
+  //
+  // 判準：候選 vod_year 落在「目標發行年之前」且差距很大 →
+  //   那不是同一部片的前作，就是另一部同名的舊作。
+  //
+  // 「銀翼殺手2099」target 發行年 = 2026 → 候選 1982 → 差距 44 年 → 擋 ✓
+  // 「仁醫2009」target 發行年 = 2009 → 候選 2009 → 一致 → 不擋 ✓
+  if (_embedIsFuture && targetInfo.year) {
+    const want = String(targetInfo.year);
+    const before = results.length;
+    const filtered = results.filter(res => {
+      const candYear = res._year ?? res.year
+        ?? extractVersionMarker(res._rawName || '')
+        ?? extractVersionMarker(res.description || '');
+      if (!candYear) return true;               // 沒有年份 → 不擋
+      const cy = parseInt(String(candYear), 10);
+      const wy = parseInt(want, 10);
+      if (!Number.isFinite(cy) || !Number.isFinite(wy)) return true;
+      // 差距 ≥ 3 年 → 不是同一部片（前作/舊版）→ 擋
+      // 差距 ≤ 2 年 → 可能是同一部片的不同版本（重映/地區首播）→ 留
+      return Math.abs(cy - wy) <= 2;
+    });
+    if (before !== filtered.length) {
+      console.log(`🚫 前作過濾(${want}, 續作代號 ${_embedYr}): ${before} -> ${filtered.length}`);
+    }
+    return filtered;
   }
 
   // 目標帶年份：只留同年份與無年份的候選。
@@ -24694,6 +25170,21 @@ async function loadDetail(link) {
     if (!meta) return null;
 
     const title = meta.title;
+    // ★★ v127：**TMDb 別名預熱** ★★
+    //
+    // 這裡是**最早**知道片名的地方（使用者點進詳情頁 / 選片時）。
+    //   → 在此 fire-and-forget 拉 TMDb 別名 → 到真正搜尋時 cache 已命中
+    //     → 搜尋的 TMDb 延遲 = 0。
+    //
+    // ★ 為什麼安全（不影響輸出）：
+    //   預熱只寫 cache，不改任何搜尋結果；搜尋時的流程完全不變，
+    //   只是「TMDb 回應是從 cache 拿」而不是「現場等」。
+    //
+    // ★ 快取 key 與搜尋時相同 → 預熱**不會**造成重複請求。
+    try {
+      _prewarmTmdbAliases(_stripSeasonSuffix(String(title || '').trim()),
+        (meta.type === 'movie' ? 'movie' : 'tv'));
+    } catch (e) { /* 預熱失敗不影響詳情頁 */ }
     // 季別處理策略（多季合併 + 標籤隔離）：
     //
     //   一次抓回多季（明確切季時把 N 放最前），原因：
