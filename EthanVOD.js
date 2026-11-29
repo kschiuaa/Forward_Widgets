@@ -4476,7 +4476,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.2.1",
+  version: "2.2.2",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
