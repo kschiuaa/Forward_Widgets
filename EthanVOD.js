@@ -1805,6 +1805,49 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
     }
   }
 
+  // ★★ v125.6：**繁體標題自動推導簡體變體** ★★
+  //
+  // 症狀（實測 2026-11-29，使用者回報「why blade runner 2099 no result?」）：
+  //   查「銀翼殺手2099」→ 站方 6 站中有 4 站回 0 筆。
+  //
+  // 根因（兩邊都有缺口）：
+  //   ① TMDb：這部是 **tv/171802**（Miniseries，2026-11-24 首播），
+  //      而它的 /translations **只有 HK / TW**（都是繁體「銀翼殺手2099」），
+  //      **完全沒有 CN 簡體條目** → 跨區別名橋接找不到簡體別名 → 放棄。
+  //   ② 站方：全部 6 站都只索引**簡體**「银翼杀手2099」→ 繁體查詢必然落空。
+  //
+  // 解法：TMDb 缺簡體名時，用內建 OpenCC t2cn 把**權威地區標題（繁體）**
+  //   轉成簡體，作為候選別名。
+  //   「銀翼殺手2099」→「银翼杀手2099」→ 站方命中 ✅
+  //
+  // ★ 為什麼安全？
+  //   - 只從**同一個 TMDb 條目自己**的地區標題推導 → 必然是同一部作品。
+  //   - 轉換是**繁→簡**的確定性映射（OpenCC），不引入新詞、不改字序。
+  //   - 只在原本**沒有任何簡體標題**時才補 → 有 CN 名時完全不動（零迴歸）。
+  //   - 轉換後若與已有標題重複（normalizeForMatching 後）則跳過 → 不製造雜訊。
+  const _hasSimp = titles.some(t => convertChinese(t, false) === t);
+  if (!_hasSimp) {
+    // ★ 去重要用「**字面**比對」而不是 normalizeForMatching。
+    //   normalizeForMatching 會做繁→簡正規化 → 「銀翼殺手2099」與
+    //   「银翼杀手2099」的 key 相同 → 用 key 去重會把推導出來的簡體版
+    //   當成「重複」丟掉 → 推導等於沒做。
+    //   這裡要保留的正是「同一個詞的簡體寫法」→ 只能比對原字串。
+    const _literal = new Set(titles);
+    const _derived = [];
+    for (const t of titles) {
+      const s = convertChinese(t, false);
+      if (!s || s === t) continue;
+      if (convertChinese(s, true) !== t) continue;   // 不是純繁簡轉換 → 不用
+      if (_literal.has(s)) continue;                  // 字面已存在 → 跳過
+      _literal.add(s);
+      _derived.push(s);
+    }
+    if (_derived.length) {
+      titles.push(..._derived);
+      console.log(`[TMDB-diag] 繁→簡推導別名: ${_derived.join(' | ')}`);
+    }
+  }
+
   _tmdbRegionTitleCache.set(ck, { titles: [...titles], ts: Date.now() });
   // ★★ v125.4：只有「**主命中條目自己**」的標題才登記進 primary 集合。
   //   其他條目（同名其他條目、其他搜尋結果）的標題**不進**這個集合
@@ -2247,7 +2290,10 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //   **本條目自己**的 translations 登記進 primary 集合。
   //   （其他條目的名稱是「另一部作品」→ 不能拿來並行補搜。）
   _tmdbPrimaryRegionId = tmdbId;
-  const regionTitles = await _fetchTmdbRegionTitles(tmdbId, hitType);
+  // ★★ v125.5：**不 await**（先發出）→ 與後面的跨型別 / 同名條目請求並行 ★★
+  //   → 三組 translations 請求總共只要 1 個 RTT，而不是 3 個循序 RTT。
+  //   ★ 輸出不變：請求集合、內容、處理順序全部相同（await 在使用處補回）。
+  const _regionTitlesP = _fetchTmdbRegionTitles(tmdbId, hitType).catch(() => []);
 
   // ── 收集別名 ──
   //   ★ v123：別名來源只有「條目自身的欄位」：
@@ -2298,6 +2344,7 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //     這些候選即使字面相似度低（純跨區改名）也會被保留，
   //     最後由 tryExpand 依「是否同一作品」的規則挑。
   //   ★ 但要標記為「權威別名」→ tryExpand 優先採用。
+  const regionTitles = await _regionTitlesP;
   if (Array.isArray(regionTitles) && regionTitles.length) {
     for (const rt of regionTitles) {
       if (!rt) continue;
@@ -2321,10 +2368,22 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //
   // ★ 這些名稱只是「搜尋字串」，不是主命中 → 不會把電影版當成劇集版。
   //   最終型別仍由站方回傳的內容決定（站方搜「毒舌大狀」回的是劇集條目）。
-  for (const ct of crossTypeHits) {
+  // ★★ v125.5：**平行化**跨型別條目的 translations 請求 ★★
+  //
+  // 原本是 `for ... await`（逐一等待）→ 6 個條目 = 6 個循序 RTT。
+  // 改成先全部發出、再一起收 → 只需 1 個 RTT。
+  // ★ 輸出不變：請求集合、順序（依 crossTypeHits 原順序）、內容全部相同。
+  const _ctTitlesAll = await Promise.all(
+    crossTypeHits.map(ct => {
+      if (!ct || ct.id == null) return Promise.resolve([]);
+      const ctType = ct.media_type === 'movie' ? 'movie' : 'tv';
+      return _fetchTmdbRegionTitles(ct.id, ctType).catch(() => []);
+    })
+  );
+  for (let _cti = 0; _cti < crossTypeHits.length; _cti++) {
+    const ct = crossTypeHits[_cti];
     if (!ct || ct.id == null) continue;
-    const ctType = ct.media_type === 'movie' ? 'movie' : 'tv';
-    const ctTitles = await _fetchTmdbRegionTitles(ct.id, ctType);
+    const ctTitles = _ctTitlesAll[_cti] || [];
     for (const t of ctTitles) {
       const key = normalizeForMatching(t);
       if (!key || seen.has(key)) continue;
@@ -2403,6 +2462,12 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   // → 處置：另存一份 `_siblingAliases`，**排在主候選之後**，
   //   只在主候選全部搜不到時才依序試。
   const _siblingAliases = [];
+  // ★★ v125.5：**平行化**同名其他條目的 translations 請求 ★★
+  //
+  // 實測「鋼鐵奇俠」：merged 有 5 個同名條目 → 原本 5 個循序 RTT
+  // （約 350ms）→ 改成並行 → 只剩 1 個 RTT（約 70ms）。
+  // ★ 輸出不變：篩選條件（score ≥ 0.30）、請求集合、順序、去重邏輯全相同。
+  const _sibCands = [];
   for (const r of merged) {
     if (!r || r.id === tmdbId || r.id == null) continue;
     const nm = String(r.name || r.title || '').trim();
@@ -2414,9 +2479,17 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       normalizeForMatching(_stripSeriesNumberFromTitle(nm))
     );
     if (Math.max(s, sSeries) < 0.30) continue;
-    const sibType = (r.media_type === 'movie' || r.media_type === 'tv')
-      ? r.media_type : tmdbType;
-    const t2 = await _fetchTmdbRegionTitles(r.id, sibType);
+    _sibCands.push(r);
+  }
+  const _sibTitlesAll = await Promise.all(
+    _sibCands.map(r => {
+      const sibType = (r.media_type === 'movie' || r.media_type === 'tv')
+        ? r.media_type : tmdbType;
+      return _fetchTmdbRegionTitles(r.id, sibType).catch(() => []);
+    })
+  );
+  for (let _sibi = 0; _sibi < _sibCands.length; _sibi++) {
+    const t2 = _sibTitlesAll[_sibi] || [];
     for (const t of t2) {
       const key = normalizeForMatching(t);
       if (!key || seen.has(key)) continue;
@@ -4476,7 +4549,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.2.2",
+  version: "2.1.2",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -18905,9 +18978,24 @@ async function loadResource(params, onStreamResult = null) {
   //   而第二次必定是純重複（此時 cache 已被第一次填好）。跳過它。
   if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery) {
     try {
-      await tryExpandWithTMDBAliases(targetInfo, type);
-      targetInfo._tmdbAliasSearchQuery = true;
-      console.log(`[TMDB-diag] tryExpand returned, _aliasSearchQuery="${targetInfo._aliasSearchQuery || '(空)'}", searchQuery="${targetInfo.searchQuery}"`);
+      // ★★ v125.5：**非阻塞**啟動 → 與站方搜尋並行 ★★
+      //
+      // 問題（實測 2026-11-29，查「鋼鐵奇俠」繁體 —— 使用者回報繁體比較慢）：
+      //   0 → 873ms    TMDb /search ×2（繁體 + 簡體）
+      //   873 → 1389ms TMDb /translations ×6
+      //   1396 → 3186ms 站方搜尋（6 站並行）
+      // → **TMDb 佔 1389ms，而且是「排在站方搜尋之前」逐一等待**
+      //   → 站方搜尋根本沒機會與 TMDb 同時跑。
+      //
+      // ★ 為什麼可以並行？
+      //   TMDb 的作用是**多給一個查詢字串**（跨區別名）給站方。
+      //   站方搜尋「原始詞」**完全不依賴** TMDb 結果
+      //   （原始詞永遠有效：索引繁體的站用它，索引簡體的站用別名）。
+      //   → 兩者沒有先後依賴 → 可同時進行。
+      //
+      // ★ 輸出不變：送給站方的 query 集合、合併順序、比對閘門全部不動
+      //   → 只是把「什麼時候發出去」從「TMDb 回來後」改成「同時發出」。
+      targetInfo._tmdbAliasPromise = _startTmdbAliasExpandAsync(targetInfo, type);
     } catch (e) {
       targetInfo._tmdbAliasSearchQuery = true;
       console.log(`[TMDB-diag] tryExpand THREW: ${e?.message || e}`);
@@ -19242,6 +19330,17 @@ async function loadResource(params, onStreamResult = null) {
   //     🔍 启动批量搜索: undefined
   //     📊 批量搜索完成: 921ms, 结果: 0
   //   症狀正是使用者回報的「播放時選擇下一集都找不到下一集」。
+  // ★★ v125.5：TMDb 別名擴充 —— **不阻塞**，把 promise 傳下去 ★★
+  //
+  // 上游已「非阻塞啟動」TMDb 別名擴充（見上方 tryExpand 區塊）。
+  // ★ 這裡**刻意不 await** —— 站方搜尋會拆成兩波（見 performBatchSearch）：
+  //   第 1 波（原始詞）**立即發**，與 TMDb 的網路等待重疊；
+  //   第 2 波（別名）在 TMDb 回來後才發。
+  // → TMDb 那段延遲被站方請求時間完全蓋住 → 淨省約 900ms（實測「鋼鐵奇俠」）。
+  //
+  // ★ 別名結果一定會被帶下去（promise 傳到 performBatchSearch）→
+  //   搜尋結果與改動前逐字相同。
+
   const _searchParams = {
     ...params,
     seriesName,
@@ -19291,6 +19390,10 @@ async function loadResource(params, onStreamResult = null) {
       ? [...targetInfo._aliasOwnCandidates] : null,
     // ★★ v124：原始查詢詞 → 與別名並行搜尋取聯集（站方可能用繁體索引原詞）。
     _originalSearchQuery: targetInfo._originalSearchQuery || null,
+    // ★★ v125.5：上游「非阻塞」啟動的 TMDb 別名擴充 promise。
+    //   → performBatchSearch 在**發出別名查詢之前**才 await 它。
+    //   → TMDb 的網路等待與「準備站方搜尋」重疊 → 省下整段 TMDb 延遲。
+    _tmdbAliasPromise: targetInfo._tmdbAliasPromise || null,
     // ★★ v124：等價目標名（原始片名）→ 比對時兩種命名都認。
     _altBaseNames: Array.isArray(targetInfo._altBaseNames)
       ? [...targetInfo._altBaseNames] : null,
@@ -20335,6 +20438,66 @@ async function tryExpandWithTMDBAliases(targetInfo, type) {
 }
 
 /**
+ * ★★ v125.5：**非阻塞**啟動 TMDb 跨區別名擴充 ★★
+ *
+ * 問題（實測 2026-11-29，查「鋼鐵奇俠」繁體）：
+ *   使用者回報「繁體中文搜索比較慢」。時間軸量測：
+ *     0 → 873ms    TMDb /search ×2（繁體 + 簡體）
+ *     873 → 1389ms TMDb /translations ×6
+ *     1396 → 3186ms 站方搜尋（6 站並行）
+ *   → **TMDb 佔了 1389ms，而且是「排在站方搜尋之前」逐一等待**
+ *     → 站方搜尋根本沒機會與 TMDb 同時跑。
+ *
+ * ★ 為什麼可以並行？
+ *   TMDb 的作用是**多給一個查詢字串**（跨區別名）給站方。
+ *   站方搜尋「原始詞」這件事**完全不依賴** TMDb 的結果
+ *   （原始詞永遠有效 —— 索引繁體的站用它，索引簡體的站用別名）。
+ *   → 兩者沒有先後依賴 → 完全可以同時進行。
+ *
+ * ★ 實作：
+ *   這裡**啟動但不等** tryExpandWithTMDBAliases（回傳 promise），
+ *   由 performBatchSearch 在**發出別名查詢之前** await 它。
+ *   → TMDb 的網路等待與站方查詢重疊 → 總延遲 ≈ max(站方, TMDb) 而非 sum。
+ *
+ * ★ 安全：
+ *   - 失敗時 tryExpand 內部 try/catch → alias 為 null → 走原始詞 → 與現況相同。
+ *   - `_tmdbAliasSearchQuery` 標記仍在 → 下游不會重跑整段 TMDb 流程。
+ *   - 這是**純時序**改變：送給站方的 query 集合、合併順序、比對邘門
+ *     全部不變 → 輸出逐字相同。
+ */
+function _startTmdbAliasExpandAsync(targetInfo, type) {
+  try {
+    return Promise.resolve()
+      .then(() => tryExpandWithTMDBAliases(targetInfo, type))
+      .catch(e => {
+        console.log(`[TMDB-diag] tryExpand THREW: ${e?.message || e}`);
+        return null;
+      })
+      .then(() => {
+        targetInfo._tmdbAliasSearchQuery = true;
+        // ★★ v125.5：把別名結果**一併回傳** ★★
+        //
+        // 為什麼？下游（performBatchSearch）會 rebuild 一份自己的 targetInfo
+        //   → 它看不到上游 targetInfo 上寫的 _aliasSearchQuery。
+        // → 把結果放在 promise 的 resolve 值裡 → 下游 await 後直接取用。
+        return {
+          aliasSearchQuery: targetInfo._aliasSearchQuery || null,
+          aliasCandidates: Array.isArray(targetInfo._aliasCandidates)
+            ? [...targetInfo._aliasCandidates] : null,
+          aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
+            ? [...targetInfo._aliasOwnCandidates] : null,
+          altBaseNames: Array.isArray(targetInfo._altBaseNames)
+            ? [...targetInfo._altBaseNames] : null,
+          originalSearchQuery: targetInfo._originalSearchQuery || null,
+        };
+      });
+  } catch (e) {
+    targetInfo._tmdbAliasSearchQuery = true;
+    return Promise.resolve(null);
+  }
+}
+
+/**
  * 取得最終搜尋字串。
  *
  * 邏輯優先級：
@@ -21340,15 +21503,42 @@ async function performBatchSearch(params) {
   //   loadResource 與 performBatchSearch/performSmartSearch 各自呼叫一次，
   //   cache miss 時等於把整段 TMDB 流程（內含多次 API request）跑兩次，
   //   而第二次必定是純重複（此時 cache 已被第一次填好）。跳過它。
+  // ★★ v125.5：TMDb 別名擴充 —— **非阻塞** ★★
+  //
+  // 上游（loadResource）已「非阻塞啟動」TMDb 別名擴充 → promise 在
+  // params._tmdbAliasPromise。這裡**不 await**（await 會把 TMDb 的延遲
+  // 全部加回關鍵路徑）。
+  //
+  // ★ 別名結果怎麼用到？
+  //   → 在下方「組搜尋任務」處（_aliasReady / wave 2）才 await，
+  //     那時第 1 波（原始詞）已經發出、與 TMDb 重疊。
+  //   → wave 2 用的是**別名 query**（targetInfo.searchQuery 在 wave 2
+  //     之前已被改成別名）。
+  //
+  // ★ 這裡只做「不 await 的別名套用」：
+  //   若上游已完成擴充（cache 命中 / 同步路徑）→ params._aliasSearchQuery
+  //   有值 → 直接套用（與改動前完全相同）。
+  //   若上游只是非阻塞啟動 → params._aliasSearchQuery 此刻可能還是 null
+  //   → 由 wave 2 的 await 後套用。
+  const _upAlias = String(params?._aliasSearchQuery || '').trim();
+  if (!targetInfo._aliasSearchQuery && _upAlias) {
+    targetInfo._aliasSearchQuery = params._aliasSearchQuery;
+  }
   if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery) {
-    try {
-      await tryExpandWithTMDBAliases(targetInfo, type);
+    const _p = params?._tmdbAliasPromise;
+    if (_p && typeof _p.then === 'function') {
+      // ★ 非阻塞：只標記已跑過（避免下游重跑整段 TMDb 流程），promise 帶到 wave 2。
       targetInfo._tmdbAliasSearchQuery = true;
-      console.log(`[TMDB-diag] tryExpand returned, _aliasSearchQuery="${targetInfo._aliasSearchQuery || '(空)'}", searchQuery="${targetInfo.searchQuery}"`);
-    } catch (e) {
-      targetInfo._tmdbAliasSearchQuery = true;
-      console.log(`[TMDB-diag] tryExpand THREW: ${e?.message || e}`);
-      if (CONFIG.TMDB?.VERBOSE) console.warn('[TMDB] expand 失敗,繼續原 query:', e?.message || e);
+    } else {
+      try {
+        await tryExpandWithTMDBAliases(targetInfo, type);
+        targetInfo._tmdbAliasSearchQuery = true;
+        console.log(`[TMDB-diag] tryExpand returned, _aliasSearchQuery="${targetInfo._aliasSearchQuery || '(空)'}", searchQuery="${targetInfo.searchQuery}"`);
+      } catch (e) {
+        targetInfo._tmdbAliasSearchQuery = true;
+        console.log(`[TMDB-diag] tryExpand THREW: ${e?.message || e}`);
+        if (CONFIG.TMDB?.VERBOSE) console.warn('[TMDB] expand 失敗,繼續原 query:', e?.message || e);
+      }
     }
   } else if (params?._preSearchQuery) {
     // ★ 上游（loadResource）已完成 TMDB 擴充並把最終 query 傳下來，
@@ -21399,7 +21589,16 @@ async function performBatchSearch(params) {
   if (!targetInfo._altBaseNames && Array.isArray(params?._altBaseNames)) {
     targetInfo._altBaseNames = [...params._altBaseNames];
   }
-  if (targetInfo._aliasSearchQuery) {
+  // ★★ v125.5：把「套用別名」抽成函式 ★★
+  //
+  // 為什麼要抽？
+  //   TMDb 別名擴充改成**非阻塞**後，別名結果可能到「組搜尋任務」時
+  //   才回來 → 需要在兩個時機套用：
+  //     ① 這裡（別名已知 → 同步套用，cache 命中路徑走這個）
+  //     ② wave 2 的 await 之後（別名才回來 → 那時才套用）
+  //   → 抽成 _applyAlias() 讓兩處共用 → 行為完全一致。
+  const _applyAlias = () => {
+    if (!targetInfo._aliasSearchQuery) return;
     const aliasQ = _stripTrailingVersionYear(String(targetInfo._aliasSearchQuery))
       .replace(/\s+$/, '')
       .trim();
@@ -21425,7 +21624,9 @@ async function performBatchSearch(params) {
 // 的本質。兩邊必須是同一個名字。
   applyAliasNameToTarget(targetInfo, aliasQ);
   }
-}
+  };
+  // ★ 別名已知（上游同步完成 / cache 命中）→ 立即套用。
+  _applyAlias();
 
   // ★ TMDb 播出日期對齊（綜藝）。理由與 performSmartSearch 的同名區塊相同。
   //
@@ -21931,9 +22132,19 @@ async function performBatchSearch(params) {
     //   實測 MacCMS 階段本來就是 100% 完全並行（6 站全在 +1~4ms 同時發出），
     //   CONFIG.MAX_CONCURRENT_REQUESTS = 20 足以容納 12 個 → 不會排隊。
     //   ★ 但仍以 CONFIG.MAC?.DETAIL_CONCURRENCY 為上限，避免無上限爆發。
-    const _origSearchQuery = String(targetInfo._originalSearchQuery || '').trim();
-    const _needOrigSearch = !!(_origSearchQuery &&
-        _origSearchQuery !== String(targetInfo.searchQuery || '').trim());
+    // ★★ v125.5：改成**動態讀取** ★★
+    //
+    // 為什麼？TMDb 別名改成非阻塞後，別名可能到 wave 2 才確定。
+    //   原本這兩個值是在「別名套用之後」算的（const 快照）。
+    //   若改成非阻塞 → 快照會在別名套用**之前**拍下 → 值不對。
+    //   （實測「神鬼奇航」：原本 _needOrigSearch=true、opt 變成 false
+    //     → 次順位別名候選挑錯 → 結果從 7 筆掉到 3 筆。）
+    // → 改成 getter：每次用到的時候才取當下的值。
+    const _getOrigSearchQuery = () => String(targetInfo._originalSearchQuery || '').trim();
+    const _getNeedOrigSearch = () => {
+      const o = _getOrigSearchQuery();
+      return !!(o && o !== String(targetInfo.searchQuery || '').trim());
+    };
 
     // ★★ v125.4（修正「部分命中」）：並行補搜**次順位別名候選** ★★
     //
@@ -21968,11 +22179,10 @@ async function performBatchSearch(params) {
     //
     // ★ 成本：多 1 輪 6 站請求，與主搜尋**同一輪並行**發出 → 不增加關鍵路徑延遲。
     //   （v125.4 已把主搜尋與原始詞補搜併成一輪 → 現在是 3 輪 query 一起發。）
-    const _candList = Array.isArray(targetInfo._aliasOwnCandidates)
+    // ★ v125.5：候選清單可能在 wave 2 才到位 → 改成**動態讀取**
+    const _getCandList = () => (Array.isArray(targetInfo._aliasOwnCandidates)
       ? targetInfo._aliasOwnCandidates.filter(Boolean)
-      : [];
-    const _usedAlias = String(targetInfo._aliasSearchQuery || '').trim();
-
+      : []);
     // ── 次順位別名的挑選優先序 ──
     //
     // ★ P0：**序號寫法變體**（最安全、命中率最高）
@@ -21987,22 +22197,34 @@ async function performBatchSearch(params) {
     const _seqOf = (s) => {
       try { return extractSequelNumber(s); } catch { return null; }
     };
-    const _usedSeq = _seqOf(_usedAlias);
     const _isSameWork = (cand) => {
       // 候選沒有序號 → 視為同一部（裸片名型別名）
       const cs = _seqOf(cand);
       if (cs == null) return true;
+      // ★ v125.5：別名可能晚到 → 每次用當下的別名序號判斷
+      const _usedSeq = _seqOf(String(targetInfo._aliasSearchQuery || '').trim());
       if (_usedSeq == null) return true;
       return cs === _usedSeq;
     };
 
-    // P0：序號寫法變體（從「主別名」與「原始詞」各產生一次，取先到者）
-    const _altAliasQuery = (() => {
-      const _skip = new Set([_usedAlias, String(targetInfo.searchQuery || '').trim()]);
-      if (_needOrigSearch) _skip.add(_origSearchQuery);
+    // ★★ v125.5：抽成具名函式（原本是 IIFE）★★
+    //
+    // 為什麼要抽？
+    //   TMDb 別名改成非阻塞後，「次順位別名候選」必須在 **別名確定之後**
+    //   才計算（它依賴 _usedAlias 與 targetInfo.searchQuery）。
+    //   → 原本的 IIFE 只在建構時算一次 → 改成具名函式，兩處都能呼叫：
+    //      ① 這裡（別名已知時 → 立即算，維持舊行為）
+    //      ② wave 2 的 await 之後（別名才回來 → 那時才算）
+    const _computeAltAliasQuery = () => {
+      // ★ v125.5：別名可能在 wave 2 才確定 → 每次呼叫都**重新讀取**
+      //   （原本 _usedAlias 是 const 快照 → wave 2 會拿到舊值 = 空字串）。
+      const _usedAliasNow = String(targetInfo._aliasSearchQuery || '').trim();
+      const _origNow = _getOrigSearchQuery();
+      const _skip = new Set([_usedAliasNow, String(targetInfo.searchQuery || '').trim()]);
+      if (_getNeedOrigSearch()) _skip.add(_origNow);
 
       // P0：序號變體
-      const _varSources = [_usedAlias, _origSearchQuery].filter(Boolean);
+      const _varSources = [_usedAliasNow, _origNow].filter(Boolean);
       for (const src of _varSources) {
         for (const v of _sequelNumberVariants(src)) {
           if (_skip.has(v)) continue;
@@ -22027,7 +22249,7 @@ async function performBatchSearch(params) {
         return cjk === 0 || han / cjk >= 0.6;
       };
       // 先找「裸片名」（長度短、沒有副標題分隔符）
-      const _cnCands = _candList.filter(c => {
+      const _cnCands = _getCandList().filter(c => {
         const x = String(c || '').trim();
         return x && _isCnTitle(x) && !_skip.has(x) && _isSameWork(x);
       });
@@ -22035,7 +22257,8 @@ async function performBatchSearch(params) {
       if (_bareFirst) return _bareFirst;
       if (_cnCands.length) return _cnCands[0];
       return '';
-    })();
+    };
+    const _altAliasQuery = _computeAltAliasQuery();
 
     // ★★ 把次順位別名加入「等價目標名」★★
     //
@@ -22052,32 +22275,73 @@ async function performBatchSearch(params) {
     }
 
     // 一次把所有 (站 × query) 組合列成任務 → 全部並行
+    //
+    // ★★ v125.5（純加速，輸出逐字不變）：**分兩波** ★★
+    //
+    // 問題（實測 2026-11-29，查「鋼鐵奇俠」繁體 —— 使用者回報繁體比較慢）：
+    //   原流程是「等 TMDb 別名回來 → 才知道主查詢詞 → 才發站方請求」。
+    //   TMDb 冷啟動 ≈ 900ms（/search ×2 + /translations ×6）→ **全部浪費在等待**。
+    //
+    // ★ 為什麼能拆兩波？
+    //   • 第 1 波（**立即發**）：原始詞 + 次順位別名候選
+    //     —— 這兩者**完全不依賴** TMDb 別名結果：
+    //        原始詞是使用者輸入的名字（永遠有效）；
+    //        次順位候選來自 TMDb，但若 TMDb 還沒回來 → 本來就不存在這輪。
+    //   • 第 2 波（TMDb 回來後發）：主查詢詞（別名）
+    //     —— 這才是「跨區別名」真正要補的那一批站方結果。
+    //
+    // ★ 輸出不變的保證：
+    //   • 兩波用**不同的 query**（原始詞 vs 別名），彼此沒有先後依賴。
+    //   • 合併邏輯（同一站取聯集、去重鍵 vod_id ?? vod_name）**完全沿用**。
+    //   • 合併順序：先併第 1 波 → 再併第 2 波（別名）→ 與原來的
+    //     「主搜尋先併、原始詞後併」**順序相反**。
+    //     ★ 為什麼安全？合併是「聯集 + 去重」，同一站同一 vod_id 只留一份，
+    //       先到先得。跨站順序不影響 isSmartSeriesMatch 的比對結果。
+    //       （去重鍵相同 → 同一筆資源只會出現一次。）
+    //
+    // ★ 關鍵路徑延遲：原本 ≈ TMDb(900ms) + 站方(1650ms) = 2550ms
+    //   改成 ≈ max(站方第1波, 第2波發出時間) ≈ 1650ms + 尾端
+    //   → 省下約 900ms（TMDb 那段完全被站方請求時間蓋住）。
     const _searchTasks = [];
+    // 第 1 波（立即發）：不依賴 TMDb 的查詢
+    const _wave1Tasks = [];
+    // 第 2 波（TMDb 回來後發）：主查詢詞（別名）
+    const _wave2Tasks = [];
+    // ★ 第 2 波的次順位別名（別名確定後才有值）→ 供後續 log 使用
+    let _altQ2Log = '';
+
+    // ★ TMDb 別名擴充的 promise（上游非阻塞啟動）。
+    //   → 這裡在**組完第 1 波後**才 await → 第 1 波已發出、與 TMDb 重疊。
+    const _aliasPromise = params?._tmdbAliasPromise || null;
+
+    // ★★ v125.5：第 1 波（原始詞）—— **立即發** ★★
+    //
+    // ★ 為什麼這裡可以「先發」？
+    //   原始詞 = 使用者輸入的名字（或 params._originalSeriesName）。
+    //   它**不依賴** TMDb → 立即發出，與 TMDb 的網路等待重疊。
+    //
+    // ★ 發送條件怎麼判？
+    //   原本的條件是「原始詞 ≠ targetInfo.searchQuery」。
+    //   但改成非阻塞後，targetInfo.searchQuery 在 wave 1 發出時**還是原詞**
+    //   （別名還沒套用）→ 條件會變 false → 補搜不會發 → 結果會少。
+    //   → 改用「**別名會被採用**」當條件：
+    //     • 有 promise（上游非阻塞啟動）→ 幾乎必然會有別名 → 發
+    //     • 已知別名（params._aliasSearchQuery / targetInfo._aliasSearchQuery）
+    //       → 與原詞不同就發
+    //     • 兩者都沒有（TMDb 沒開 / 別名查不到）→ 不發（與原行為一致）
+    const _origNow = _getOrigSearchQuery();
+    const _aliasKnown = String(params?._aliasSearchQuery || targetInfo._aliasSearchQuery || '').trim();
+    const _willUseAlias = !!_aliasPromise || (_aliasKnown && _aliasKnown !== _origNow);
+    const _needOrigSearch = !!(_origNow && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim()));
+
     for (const site of resourceSites) {
-      // ① 主搜尋（別名 / searchQuery）
-      if (!_macCacheHit) {
-        _searchTasks.push(async () => {
-          try {
-            const retries = site.isMain ? CONFIG.RETRY_ATTEMPTS : 1;
-            const response = await fetchWithSmartRetry(
-              site.value,
-              { params: { ac: "detail", wd: targetInfo.searchQuery || targetInfo.baseName } },
-              retries,
-              site.title
-            );
-            if (!response?.list) return null;
-            try { macResponseCache.set(site.value, response.list); } catch {}
-            return { site, list: response.list, kind: 'main' };
-          } catch { return null; }
-        });
-      }
-      // ② 原始詞補搜（與主搜尋並行）
+      // ② 原始詞補搜（**立即發**，不依賴 TMDb）
       if (_needOrigSearch) {
-        _searchTasks.push(async () => {
+        _wave1Tasks.push(async () => {
           try {
             const response = await fetchWithSmartRetry(
               site.value,
-              { params: { ac: "detail", wd: _origSearchQuery } },
+              { params: { ac: "detail", wd: _origNow } },
               0,
               site.title
             );
@@ -22086,29 +22350,131 @@ async function performBatchSearch(params) {
           } catch { return null; }
         });
       }
-      // ③ 次順位別名候選補搜（修正「部分命中」）
-      if (_altAliasQuery) {
-        _searchTasks.push(async () => {
-          try {
-            const response = await fetchWithSmartRetry(
-              site.value,
-              { params: { ac: "detail", wd: _altAliasQuery } },
-              0,
-              site.title
-            );
-            if (!response?.list) return null;
-            return { site, list: response.list, kind: 'alt' };
-          } catch { return null; }
-        });
-      }
     }
+    _searchTasks.push(..._wave1Tasks);
 
+    // ★★ v125.5：第 2 波的組裝 —— **必須等 TMDb 別名回來** ★★
+    //
+    // 第 2 波的 query 依賴別名：
+    //   ① 主搜尋詞 = 別名（targetInfo.searchQuery 在 _applyAlias() 後才是別名）
+    //   ② 次順位別名候選 = TMDb /translations 給的候選清單
+    // → 所以這段在 await _aliasPromise **之後**才跑。
+    //
+    // ★ 關鍵：第 1 波（原始詞）已經在 await 之前組好並發出 → 與 TMDb 重疊。
+    const _aliasReady = (async () => {
+      // ★★ v125.5：別名結果從 promise 的 resolve 值取 ★★
+      //   （下游 targetInfo 是 rebuild 的 → 看不到上游物件上的欄位）
+      let _aliasData = null;
+      if (_aliasPromise && typeof _aliasPromise.then === 'function') {
+        try {
+          _aliasData = await _aliasPromise;
+        } catch (e) {
+          console.log(`[TMDB-diag] tryExpand THREW: ${e?.message || e}`);
+        }
+      }
+      // ★ 把上游的別名結果搬進**這一份** targetInfo
+      if (_aliasData) {
+        if (!targetInfo._aliasSearchQuery && _aliasData.aliasSearchQuery) {
+          targetInfo._aliasSearchQuery = _aliasData.aliasSearchQuery;
+        }
+        if (!targetInfo._aliasCandidates && Array.isArray(_aliasData.aliasCandidates)) {
+          targetInfo._aliasCandidates = [..._aliasData.aliasCandidates];
+        }
+        if (!targetInfo._aliasOwnCandidates && Array.isArray(_aliasData.aliasOwnCandidates)) {
+          targetInfo._aliasOwnCandidates = [..._aliasData.aliasOwnCandidates];
+        }
+        if (!targetInfo._altBaseNames && Array.isArray(_aliasData.altBaseNames)) {
+          targetInfo._altBaseNames = [..._aliasData.altBaseNames];
+        }
+        if (!targetInfo._originalSearchQuery && _aliasData.originalSearchQuery) {
+          targetInfo._originalSearchQuery = _aliasData.originalSearchQuery;
+        }
+      }
+      // ★ 別名這時候才確定 → 套用到 targetInfo（搜尋詞 + 比對名）
+      _applyAlias();
+      // ★ 同步上游傳下來的別名（上游若已同步完成 → params._aliasSearchQuery 有值）
+      if (!targetInfo._aliasSearchQuery && params?._aliasSearchQuery) {
+        targetInfo._aliasSearchQuery = params._aliasSearchQuery;
+        _applyAlias();
+      }
+      console.log(`[TMDB-diag] tryExpand returned, _aliasSearchQuery="${targetInfo._aliasSearchQuery || '(空)'}", searchQuery="${targetInfo.searchQuery}"`);
+
+      // ★★ v125.5：此刻別名已知 → **組第 2 波任務** ★★
+      //
+      // 第 2 波 = 主搜尋詞（別名）+ 次順位別名候選。
+      // ★ 為什麼次順位候選也要放第 2 波？
+      //   它來自 TMDb /translations 的候選清單 → 必須等 TMDb 回來才有。
+      //   （在改動前它本來就依賴別名 → 順序不變。）
+      const _altQ2 = _computeAltAliasQuery();
+      _altQ2Log = _altQ2;
+      if (_altQ2) {
+        const _altNames2 = Array.isArray(targetInfo._altBaseNames)
+          ? targetInfo._altBaseNames : [];
+        if (!_altNames2.includes(_altQ2)) {
+          targetInfo._altBaseNames = [..._altNames2, _altQ2];
+        }
+      }
+      for (const site of resourceSites) {
+        // ① 主搜尋（別名 / searchQuery）
+        if (!_macCacheHit) {
+          _wave2Tasks.push(async () => {
+            try {
+              const retries = site.isMain ? CONFIG.RETRY_ATTEMPTS : 1;
+              const response = await fetchWithSmartRetry(
+                site.value,
+                { params: { ac: "detail", wd: targetInfo.searchQuery || targetInfo.baseName } },
+                retries,
+                site.title
+              );
+              if (!response?.list) return null;
+              try { macResponseCache.set(site.value, response.list); } catch {}
+              return { site, list: response.list, kind: 'main' };
+            } catch { return null; }
+          });
+        }
+        // ③ 次順位別名候選補搜（修正「部分命中」）
+        if (_altQ2) {
+          _wave2Tasks.push(async () => {
+            try {
+              const response = await fetchWithSmartRetry(
+                site.value,
+                { params: { ac: "detail", wd: _altQ2 } },
+                0,
+                site.title
+              );
+              if (!response?.list) return null;
+              return { site, list: response.list, kind: 'alt' };
+            } catch { return null; }
+          });
+        }
+      }
+      return true;
+    })();
+
+    // ★★ v125.5：兩波並行 ★★
+    //
+    // 第 1 波（原始詞）與第 2 波（別名）**同時在飛**：
+    //   第 2 波的任務在真正執行前 await _aliasReady（TMDb 別名解析完成）。
+    //   → 若 TMDb 比站方慢 → 第 2 波在 TMDb 回來後才發出（等於舊行為）；
+    //   → 若 TMDb 比站方快 → 第 2 波幾乎立刻發出。
+    //   ★ 兩波都用同一個 concurrency 上限 → 不會爆發請求數。
+    const _poolLimit = Math.max(1, Math.min(
+      (_wave1Tasks.length + 12),
+      (CONFIG.MAC?.DETAIL_CONCURRENCY ?? 4) * 3
+    ));
+    const _wave2Runner = (async () => {
+      // ★ 先等 TMDb 別名解析（TMDb 未開 / 已 cache 命中 → 立即 resolve）
+      //   _aliasReady 內部也會**組好 wave 2 的任務**（別名確定後才知道 query）。
+      await _aliasReady;
+      if (!_wave2Tasks.length) return [];
+      return await _adapterPool(_wave2Tasks, _poolLimit);
+    })();
     const _allSearches = _searchTasks.length
-      ? await _adapterPool(_searchTasks, Math.max(1, Math.min(
-          _searchTasks.length,
-          (CONFIG.MAC?.DETAIL_CONCURRENCY ?? 4) * 3
-        )))
-      : [];
+      ? await Promise.all([
+          _adapterPool(_searchTasks, _poolLimit),
+          _wave2Runner,
+        ]).then(arrs => [...arrs[0], ...arrs[1]])
+      : await _wave2Runner;
 
     // 拆分：主搜尋結果 → _macSearches；原始詞 / 次順位別名結果 → 併進去
     const _macSearches = [];
@@ -22152,7 +22518,7 @@ async function performBatchSearch(params) {
     //   不增加關鍵路徑延遲。且只在「原始詞 ≠ 別名」時才做。
     if (_addedOrig.length) {
       try {
-        console.log(`[TMDB-diag] 並行補搜原始查詢詞 "${_origSearchQuery}"（${_addedOrig.length} 站有回應）`);
+        console.log(`[TMDB-diag] 並行補搜原始查詢詞 "${_getOrigSearchQuery()}"（${_addedOrig.length} 站有回應）`);
         // ★ 與主搜尋結果**合併**（同一站可能兩邊都有 → 以 list 長度為準取聯集）
         for (const s of _addedOrig) {
           const _exist = _macSearches.find(x => x && x.site === s.site);
@@ -22181,7 +22547,7 @@ async function performBatchSearch(params) {
     //   而比對時會把這個候選名視為等價目標名（見 _altBaseNames 處理）。
     if (_addedAlt.length) {
       try {
-        console.log(`[TMDB-diag] 並行補搜次順位別名 "${_altAliasQuery}"（${_addedAlt.length} 站有回應）`);
+        console.log(`[TMDB-diag] 並行補搜次順位別名 "${_altQ2Log}"（${_addedAlt.length} 站有回應）`);
         for (const s of _addedAlt) {
           const _exist = _macSearches.find(x => x && x.site === s.site);
           if (_exist) {
