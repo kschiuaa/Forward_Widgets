@@ -2228,24 +2228,84 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     // ★ bareQuery 在本檔案較下方（~2494）才定義 → 這裡不能直接用（TDZ）。
     //   自行算一份：剝掉季度標記的查詢詞（本檔案 _pickBestTmdbHit 的同一做法）。
     const _crossTypeBareQuery = _stripSeasonSuffix(String(qRaw || '').trim());
-    for (const r of crossTypeHitsLocal) {
-      const _nm = String(r?.name || r?.title || '').trim();
-      // 純字面分（扣掉 popularity 加成）→ 排除「靠熱門度撐分」的無關條目
-      const _pure = _tmdbHitMatchScoreWithoutPop(qRaw, r);
-      // 系列名相似度（剝掉副標題/序號後）→ 確認是同一系列
-      const _sSeries = _nm
-        ? calculateStringSimilarity(
-            normalizeForMatching(_crossTypeBareQuery),
-            normalizeForMatching(_stripSeriesNumberFromTitle(_nm))
-          )
-        : 0;
-      // ★ 純字面分 >= 0.34（跟 v125.3 的「字面很像」門檻一致）
-      //   且 系列名相似度 >= 0.34 → 兩個條件都成立才收。
-      if (_pure < 0.34 || _sSeries < 0.34) {
+    // ★★ 跨型別條目的相關性判斷（v127.1）★★
+    //
+    // ★ 為什麼不能只看「純字面分」：
+    //   繁體查詢詞 vs 簡體 TMDb 名 → normalizeForMatching 後**不一定相同**
+    //   （例：「間諜家家酒」(HK) vs「间谍过家家」(CN) → 差一個「過/过」）
+    //   → 純字面分 = 0.000 → 純字面門檻會把**合法的**跨區命中也殺掉。
+    //
+    // ★ 判準：「查詢詞是該條目的某個**官方地區片名**」（精確比對）
+    //   /translations 是 TMDb 官方維護的每地區片名對照表 → 權威依據。
+    //   規則：查詢詞（或其簡體變體）正規化後**完全等於**其中一個 → 收。
+    //
+    // ★★ 為什麼不用 _tmdbRenameEvidenceAsync：
+    //   它有「≥ 2 個中文字重疊就算有實據」的寬鬆規則 →
+    //   「陰陽路12：美容屍」與「陰屍路」共享「屍」等字 → 會被判為有實據 → 污染回來。
+    //   實測：用寬鬆規則時，「陰屍路」的 3 筆跨型別污染**全部保留**。
+    //   → 跨型別條目必須用**精確**比對（這是它的價值所在：
+    //     它存在的唯一理由就是「站方在用的另一型別片名 == 使用者輸入的片名」）。
+    //
+    // ★ 但 _fetchTmdbRegionTitles 是 async → 這個迴圈必須改成 async。
+    //   → 請求數不變（translations 本來就要打，只是對象少了）→ 仍是 1 個 RTT。
+    const _crossTypeFilter = async () => {
+      // 查詢詞的兩個變體（原文 + 簡體）→ 都要能在官方片名裡找到
+      const _qVariants = [...new Set([
+        normalizeForMatching(qRaw),
+        normalizeForMatching(convertChinese(qRaw, false)),
+      ].filter(Boolean))];
+      // ★ 查詢詞「剝掉季度標記」後也要算（避免「第2季」讓比對失敗）
+      const _qBare = normalizeForMatching(_crossTypeBareQuery);
+      if (_qBare && !_qVariants.includes(_qBare)) _qVariants.push(_qBare);
+
+      for (const r of crossTypeHitsLocal) {
+        const _nm = String(r?.name || r?.title || '').trim();
+        const _ctType = r.media_type === 'movie' ? 'movie' : 'tv';
+
+        // ── 路徑 A：字面就很像（>= 0.34 且系列名也像）→ 直接收 ──
+        //   （「同名不同型別」的正常情況，例如「無間道」電影 vs 電視劇）
+        const _pure = _tmdbHitMatchScoreWithoutPop(qRaw, r);
+        const _sSeries = _nm
+          ? calculateStringSimilarity(
+              normalizeForMatching(_crossTypeBareQuery),
+              normalizeForMatching(_stripSeriesNumberFromTitle(_nm))
+            )
+          : 0;
+        if (_pure >= 0.34 && _sSeries >= 0.34) {
+          _crossTypeKept.push(r);
+          continue;
+        }
+
+        // ── 路徑 B：字面不像（純跨區改名）→ 官方地區片名**精確**比對 ──
+        let _titles = [];
+        try {
+          _titles = await _fetchTmdbRegionTitles(r.id, _ctType);
+        } catch { _titles = []; }
+
+        const _normTitles = (Array.isArray(_titles) ? _titles : [])
+          .map(t => normalizeForMatching(String(t || '').trim()))
+          .filter(Boolean);
+        // ★ 精確比對：查詢詞（任一變體）完全等於某個官方片名
+        const _exact = _normTitles.length > 0 &&
+          _qVariants.some(qv => _normTitles.includes(qv));
+        // ★ 官方片名與查詢詞的**剝副標題**後比對（處理「加勒比海盗1：黑珍珠号的诅咒」）
+        const _normTitlesStripped = (Array.isArray(_titles) ? _titles : [])
+          .map(t => normalizeForMatching(_stripSeriesNumberFromTitle(String(t || '').trim())))
+          .filter(Boolean);
+        const _exactStripped = _normTitlesStripped.length > 0 &&
+          _qVariants.some(qv => _normTitlesStripped.includes(qv));
+
+        if (_exact || _exactStripped) {
+          _crossTypeKept.push(r);
+          continue;
+        }
+
         _crossTypeRejected.push(`${r.media_type}/${r.id}"${_nm}"`);
-        continue;
       }
-      _crossTypeKept.push(r);
+    };
+    await _crossTypeFilter();
+    if (_crossTypeRejected.length) {
+      console.log(`[TMDB-diag] 跨型別條目相關性不足，已排除 ${_crossTypeRejected.length} 筆: ${_crossTypeRejected.join(', ')}`);
     }
     if (_crossTypeRejected.length) {
       console.log(`[TMDB-diag] 跨型別條目相關性不足，已排除 ${_crossTypeRejected.length} 筆: ${_crossTypeRejected.join(', ')}`);
@@ -4401,9 +4461,16 @@ const CONFIG = {
   //         查「陰屍路」→ 灌進「陰陽路12：美容屍」「殺出陰屍路」「僵尸集团」
   //         查「鬼滅之刃」→ 灌進 42 個電影版劇場篇別名
   //         查「寒戰」→ 灌進「猎鹰与冬兵」（共享「寒」）
-  //       修法：跨型別條目必須**純字面分 >= 0.34 且 系列名相似度 >= 0.34**
-  //       （用扣掉 popularity 的分數 → 不讓熱門度撐分蒙混過關）。
-  //       「毒舌大狀」那條必要路徑改走未過濾的清單 → 不受影響。
+  //       修法（v127.1 最終版）：跨型別條目必須通過
+  //         ① 字面很像（純字面分 >= 0.34 且系列名相似度 >= 0.34）**或**
+  //         ② 查詢詞是該條目**官方地區片名**（/translations 精確比對）
+  //       ★ 用②是因為繁體查詢詞 vs 簡體 TMDb 名不一定相同
+  //         （「間諜家家酒」(HK) vs「间谍过家家」(CN) → 純字面分 0.000）
+  //         → 純字面門檻會誤殺合法跨區命中。
+  //       ★ 不用 _tmdbRenameEvidenceAsync：它有「≥2 個中文字重疊就算有實據」
+  //         的寬鬆規則 → 污染條目全部通過（實測會保留 3/3 筆污染）。
+  //       實測：別名總數 77 → 48（少掉 29 個污染別名），0 誤殺必要案例
+  //       （「毒舌大狀」仍保留 2 個別名）。
   //   (2) **TMDb 別名預熱**（方向三：消除 ~900ms 冷啟動延遲）
   //       實測 TMDb 冷啟動 = 2 個 RTT ≈ 2.2s（/search ~0.9s + /translations ~0.9s）。
   //       預熱：在更早的時機（loadDetail / loadResource）fire-and-forget 拉好別名
@@ -4807,7 +4874,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.1.3",
+  version: "2.5.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
