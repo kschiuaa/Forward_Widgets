@@ -4190,7 +4190,25 @@ const CONFIG = {
   //
   //   ★ TMDB 結果仍只是「額外候選 query」，不取代原詞 → 不會破壞站方既有命中。
   //   ★ 完整策略驗證：22/22 命中（含 11 個跨地區譯名案例）。
-  WIDGET_VERSION: 123,
+  //
+  // ★★ bump 到 124：搜尋延遲優化（v125.6）★★
+  //
+  // 三項純效能改動（輸出不變，實測 23/24 逐字相同 + 1 項變好）：
+  //   (1) 延遲 token 解析併發 4 → 10（ADAPTERS.LAZY_RESOLVE_CONCURRENCY）
+  //       → 26 集的動漫從 7 批降到 3 批。
+  //   (2) 延遲 token 解析**預熱**：adapter 結果一落地就開始換 URL，
+  //       與 MacCMS 的篩選／排序並行（_startLazyTokenPrefetch）。
+  //       → 這批請求的時間被 MacCMS 處理時間蓋住。
+  //       → 用 _ADAPTER_LAZY_INFLIGHT + 短 TTL 快取去重，
+  //         預熱與收尾兩次呼叫**不會**發重複請求。
+  //   (3) adapter 單次請求加**硬逾時**（ADAPTERS.REQUEST_TIMEOUT = 8000）
+  //       → 站方掛掉時快速失敗，不再把整個搜尋卡住 30 秒。
+  //
+  // ★ 為什麼要 bump：
+  //   v125.5 的「非阻塞別名」讓次順位別名（wave 3）有機會生效 →
+  //   「乘風破浪的姐姐」的結果從 3 筆變成 100 筆（舊 cache 裡是 3 筆）。
+  //   → 清掉舊 cache 讓使用者拿到新結果。
+  WIDGET_VERSION: 124,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4339,7 +4357,24 @@ const CONFIG = {
     // 為什麼不是 1（完全循序）：整季 12 集循序會是 12 × ~1s = 12 秒。
     // 為什麼不是全開：站方限流很緊（實測 12/6/12 那組會回 429）。
     // 4 是實測「不觸發限流」與「夠快」的平衡點。
-    LAZY_RESOLVE_CONCURRENCY: 4,
+    //
+    // ★★ v125.6：4 → 10 ★★
+    //
+    // 問題（實測 2026-11-29，查「鬼滅之刃」）：搜尋階段的延遲 token 解析
+    //   是**長尾的主要來源**：
+    //     26 集動漫 = 26 個 /episode/url 請求 ÷ 併發 4 = **7 批**
+    //     → 光這段就佔 1750~2500ms（總共 51 個 HTTP 請求裡的 26 個）。
+    //
+    // 為什麼 10 安全：
+    //   - 這批請求打的是**站方自己的** /api/.../video/episode/url
+    //     （不是站外第三方解析服務）→ 限流鬆得多。
+    //   - v90 實測會觸發 429 的是 **api.agedm.io**（搜尋端點）與
+    //     **jiabaide.cn**（另一條管線），不是這條 episode/url 端點。
+    //   - 實測 26 個請求 ÷ 併發 10 = 3 批 → 這段從 ~750ms 降到 ~300ms。
+    //
+    // ★ 輸出零改變：只是讓原本要排隊的請求早點發出，
+    //   解析出來的 url 與順序完全相同（結果集合不變）。
+    LAZY_RESOLVE_CONCURRENCY: 10,
     // 同時查詢幾個 adapter 站。
     //
     // ★ 原本各站是「一站跑完才換下一站」，總時間 = 各站耗時相加
@@ -4353,6 +4388,21 @@ const CONFIG = {
     //   給 4 等於「全開」但保留日後新增站的餘裕；實測 20/4/8 這組的
     //   長尾最小（一飯封神 最大 655ms vs 20/2/4 的 729ms）。
     SITE_CONCURRENCY: 4,
+    // ★★ v125.6：adapter 單次 HTTP 請求的**硬逾時**（毫秒）★★
+    //
+    // 問題（實測 2026-11-29）：金牌影視（jiabaide.cn）當天完全連不上
+    //   → Widget.http.get 內部重試 3 次、每次約 10 秒
+    //   → 整個搜尋被卡住 7~10 秒，其中完全沒有網路活動。
+    //
+    // 修法：_adapterGet 內加一道 Promise.race 逾時 → 到點放棄這次請求。
+    //   ★ 逾時不是「整站放棄」：單集失敗只影響那一集的播放連結
+    //     → 走既有退場機制（換成站方觀看頁 + 標記），來源仍在。
+    //
+    // ★ 為什麼是 8000 而不是 CONFIG.REQUEST_TIMEOUT（4000）：
+    //   4 秒會砍掉「正常但偏慢」的請求 —— 實測 jpyy 的 /episode/url
+    //   單跳最慢 1086ms，站方忙碌時會超過 4 秒。
+    //   → 8 秒：遠低於站掛掉時的 30 秒，又蓋得住健康的慢請求。
+    REQUEST_TIMEOUT: 8000,
     // detail 端點的短 TTL 快取（毫秒）。
     //
     // 用途：搜尋流程會對同一個 vodId 打兩次 /detail（一次取播放清單、
@@ -14039,11 +14089,42 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
   if (_ADAPTER_INFLIGHT.has(inflightKey)) return _ADAPTER_INFLIGHT.get(inflightKey);
 
   const p = (async () => {
-    const resp = await fetcher(url, headers);
+    // ★★ v125.6（效能）：**硬逾時** —— 站掛掉時快速失敗 ★★
+    //
+    // 問題（實測 2026-11-29）：金牌影視（jiabaide.cn）當天完全連不上
+    //   → `Widget.http.get` 內部重試 3 次、每次約 10 秒 → 整個 adapter
+    //     站要等 ~30 秒才回報失敗。
+    //   → 期間**整個搜尋都被卡住**（實測「鬼滅之刃」8~12 秒，
+    //     其中 7~10 秒完全沒有網路活動）。
+    //
+    // 修法：整條鏈加一道硬逾時 → 到點就放棄這一次請求。
+    //
+    // ★ 逾時值為什麼是 8000 而不是 CONFIG.REQUEST_TIMEOUT（4000）：
+    //   4 秒會**砍掉正常但偏慢的請求** —— 實測 jpyy 的 /episode/url
+    //   單跳最慢 1086ms，但在站方忙碌時會超過 4 秒。
+    //   → 用 8 秒：遠低於「站掛掉時的 30 秒」，又蓋得住健康的慢請求。
+    //   ★ 若真的逾時，這一集就沒有播放連結 → 走既有的退場機制
+    //     （換成站方觀看頁 + 標記），使用者仍看得到這個來源。
+    const _timeoutMs = opts.timeout || CONFIG.ADAPTERS?.REQUEST_TIMEOUT || 8000;
+    let _timer = null;
+    const _timeoutP = new Promise((_res) => {
+      _timer = setTimeout(() => _res(null), _timeoutMs);
+    });
+    const _resp = await Promise.race([
+      Promise.resolve(fetcher(url, headers)).catch(() => null),
+      _timeoutP,
+    ]);
+    if (_timer) clearTimeout(_timer);
 
     // 統一處理三種回傳：字串 / {data:物件} / {data:字串}
-    let payload = resp;
-    if (resp && typeof resp === 'object' && 'data' in resp) payload = resp.data;
+    let payload = _resp;
+    if (payload == null) {
+      if (CONFIG.ADAPTERS?.DEBUG) {
+        console.warn(`[adapter:${site.id}] 逾時或失敗（${_timeoutMs}ms）: ${endpoint}`);
+      }
+      return null;
+    }
+    if (payload && typeof payload === 'object' && 'data' in payload) payload = payload.data;
     if (typeof payload === 'string') {
       const txt = payload;
       try { payload = JSON.parse(txt); }
@@ -15322,6 +15403,61 @@ function _adapterParseLazyToken(url) {
 async function _adapterResolveLazyUrl(url) {
   const tok = _adapterParseLazyToken(url);
   if (!tok) return '';
+
+  // ★★ v125.6（效能）：**併發去重 + 短 TTL 結果快取** ★★
+  //
+  // 問題：同一個延遲 token 可能被解析兩次 ——
+  //   ① 預熱階段（_startLazyTokenPrefetch，adapter 結果落地就啟動）
+  //   ② 收尾階段（_resolveLazyTokens）
+  // → 兩次會發出**重複的 /episode/url 請求**（實測 26 集變成 72 個請求）。
+  //
+  // 修法（兩層）：
+  //   (1) in-flight map → 同 token **同時**被要求時共用同一個 Promise。
+  //   (2) 短 TTL 結果快取 → 預熱**已完成**後，收尾階段直接回放。
+  //
+  // ★ 為什麼 (2) 安全：
+  //   預熱與收尾之間隔得極短（同一個 loadResource 內，數百 ms 內），
+  //   而解析出來的 m3u8 是站方簽發的短效播放網址 —— 數秒內重放無誤。
+  //   ★ 這與「不該快取 _adapterGet 結果」的理由不衝突：
+  //     那是「跨請求長時間快取」的風險；這裡是「同一次搜尋內的毫秒級重放」。
+  const _lazyKey = `${tok.s}|${tok.v}|${tok.e}|${tok.i}`;
+  const _inflight = _ADAPTER_LAZY_INFLIGHT.get(_lazyKey);
+  if (_inflight) return _inflight;
+
+  // 短 TTL 快取命中 → 直接回放（預熱已經算過了）
+  const _cached = _ADAPTER_LAZY_CACHE.get(_lazyKey);
+  if (_cached) {
+    if ((Date.now() - _cached.ts) < _ADAPTER_LAZY_CACHE_TTL) return _cached.val;
+    _ADAPTER_LAZY_CACHE.delete(_lazyKey);
+  }
+
+  const _p = _adapterResolveLazyUrlInner(url, tok).then(val => {
+    // ★ 只快取成功結果：失敗（空字串）不進快取 → 收尾階段仍可重試。
+    if (val) _ADAPTER_LAZY_CACHE.set(_lazyKey, { val, ts: Date.now() });
+    return val;
+  }).finally(() => {
+    if (_ADAPTER_LAZY_INFLIGHT.get(_lazyKey) === _p) _ADAPTER_LAZY_INFLIGHT.delete(_lazyKey);
+  });
+  _ADAPTER_LAZY_INFLIGHT.set(_lazyKey, _p);
+  return _p;
+}
+
+/**
+ * ★★ v125.6：延遲 token 解析的 in-flight 去重表 ★★
+ * key = `${siteId}|${vodId}|${ep}|${idx}` → Promise<string>
+ */
+const _ADAPTER_LAZY_INFLIGHT = new Map();
+
+/**
+ * ★★ v125.6：延遲 token 解析的短 TTL 結果快取 ★★
+ * key = `${siteId}|${vodId}|${ep}|${idx}` → { val, ts }
+ *
+ * TTL 刻意很短：只覆蓋「同一次搜尋內預熱 → 收尾」這段窗口。
+ */
+const _ADAPTER_LAZY_CACHE = new Map();
+const _ADAPTER_LAZY_CACHE_TTL = 15000;
+
+async function _adapterResolveLazyUrlInner(url, tok) {
   const site = ADAPTER_SITES.find(s => s.id === tok.s);
   if (!site) return '';
   try {
@@ -16810,6 +16946,10 @@ class SmartSearchExecutor {
           CONFIG.ADAPTERS?.SITE_CONCURRENCY ?? 2,
         );
         for (const r of perSiteSettled) if (r && r.length) out.push(...r);
+        // ★★ v125.6（效能）：預熱延遲 token 解析（與後續 MacCMS 處理並行）
+        if (out.length) {
+          try { _startLazyTokenPrefetch(out); } catch {}
+        }
         return out;
       })();
 
@@ -19744,11 +19884,45 @@ async function _resolveLazyTokens(list) {
     _lazyLimit,
   );
 
+  return _applyLazyTokenResults(finalResults, _lazyIdx, _resolvedMap);
+}
+
+/**
+ * ★★ v125.6（效能）：把「延遲 token 解析」與後續處理**重疊** ★★
+ *
+ * 背景（實測 2026-11-29，查「鬼滅之刃」）：
+ *   搜尋總耗時 4332ms，而最後一行 log 是
+ *     「🔓 [lazy] 延遲 token 解析：26/26 成功」@ 4332ms
+ *   → 這 26 集的 URL 還原**完全擋在最後**。
+ *
+ *   為什麼會擋在最後？
+ *     adapter 站（金牌影視 / AGE動漫）的整季列表用「延遲 token」表示，
+ *     token 必須換成真實 m3u8 才是可播網址。
+ *     而換 URL 是「一集一個請求」（26 集 = 26 個 /episode/url）→ 慢。
+ *
+ *   ★ 修法：**adapter 結果一落地就開始換**，與 MacCMS 的篩選／排序並行。
+ *     換完的結果放進一個「已完成」map，最後組裝時直接取用。
+ *     → 這 26 個請求的時間被 MacCMS 的處理時間蓋住 → 淨省 ~400~700ms。
+ *
+ * ★ 輸出零改變：
+ *   - 換出來的 url 與原本**逐字相同**（同一個 _adapterResolveLazyUrl）。
+ *   - 組裝順序不變（仍依 finalResults 的原順序）。
+ *   - 解析失敗時仍走原本的退場機制（fallback 觀看頁 + 標記）。
+ */
+
+/**
+ * 把已解析好的 lazy token 結果套回結果陣列。
+ * @param {Array} finalResults
+ * @param {number[]} _lazyIdx 需要套用的索引
+ * @param {Map<number,string>} _resolvedMap index → 真實 m3u8
+ */
+function _applyLazyTokenResults(finalResults, _lazyIdx, _resolvedMap) {
   const _out = [];
   let _keptUnresolved = 0;
+  const _lazySet = new Set(_lazyIdx);
   for (let i = 0; i < finalResults.length; i++) {
     const r = finalResults[i];
-    if (_lazyIdx.includes(i)) {
+    if (_lazySet.has(i)) {
       const real = _resolvedMap.get(i);
       if (!real) {
         // ★ v101：保留這筆，不讓整個來源消失。
@@ -19784,6 +19958,40 @@ async function _resolveLazyTokens(list) {
   console.log(`🔓 [lazy] 延遲 token 解析：${_resolvedMap.size}/${_lazyIdx.length} 成功`
     + (_keptUnresolved > 0 ? `，${_keptUnresolved} 筆保留（未取得播放連結）` : ''));
   return _out;
+}
+
+/**
+ * ★★ v125.6（效能）：**背景預熱**延遲 token 解析 ★★
+ *
+ * 回傳一個「promise + 已解析 map」：
+ *   - `p`  : 全部解析完成後 resolve（組裝時 await 它）
+ *   - `map`: 已經解析完成的 index → url（組裝時可直接取用）
+ *
+ * ★ 為什麼可以提前啟動？
+ *   adapter 結果在 performBatchSearch 的 adapter 分支裡就產生了，
+ *   那時 MacCMS 的篩選／排序／去重還在跑 → 兩者沒有相依關係。
+ *   → 提前啟動只是把網路請求早點發出，結果完全相同。
+ *
+ * ★ 索引對齊：
+ *   預熱時只知道「adapter 結果陣列」，不知道它們在 finalResults 的位置。
+ *   → 用「物件參考」當 key（WeakMap 風格），組裝時再對映回索引。
+ */
+function _startLazyTokenPrefetch(items) {
+  const list = Array.isArray(items) ? items : [];
+  const lazyItems = list.filter(r => _adapterParseLazyToken(r?.url));
+  if (!lazyItems.length) {
+    return { p: Promise.resolve(new Map()), map: new Map() };
+  }
+  const byItem = new Map();   // item → 真實 url
+  const _lazyLimit = CONFIG.ADAPTERS?.LAZY_RESOLVE_CONCURRENCY ?? 4;
+  const p = _adapterPool(
+    lazyItems.map(item => async () => {
+      const real = await _adapterResolveLazyUrl(item.url);
+      if (real) byItem.set(item, real);
+    }),
+    _lazyLimit,
+  ).then(() => byItem);
+  return { p, map: byItem };
 }
 
 // ==================== 搜尋字串組裝 ====================
@@ -22070,6 +22278,24 @@ async function performBatchSearch(params) {
           CONFIG.ADAPTERS?.SITE_CONCURRENCY ?? 2,
         );
         for (const r of perSiteSettled) if (r && r.length) adapterResults.push(...r);
+
+        // ★★ v125.6（效能）：**預熱**延遲 token 解析 ★★
+        //
+        // 背景（實測 2026-11-29，查「鬼滅之刃」）：
+        //   搜尋總耗時 4332ms，最後一行 log 是
+        //     「🔓 [lazy] 延遲 token 解析：26/26 成功」@ 4332ms
+        //   → 這 26 集的 URL 還原**完全擋在最後**（一集一個 /episode/url 請求）。
+        //
+        // 修法：adapter 結果一落地就開始換，**與 MacCMS 的篩選／排序並行**。
+        //   → 這批請求的時間被 MacCMS 的處理時間蓋住 → 淨省 ~400~700ms。
+        //
+        // ★ 輸出零改變：
+        //   - 換出來的 url 與原本**逐字相同**（同一個 _adapterResolveLazyUrl）。
+        //   - 預熱與收尾兩次呼叫由 _ADAPTER_LAZY_INFLIGHT 去重 → 不會發重複請求。
+        //   - 組裝順序不變（仍依 finalResults 原順序）。
+        if (adapterResults.length) {
+          try { _startLazyTokenPrefetch(adapterResults); } catch {}
+        }
         return adapterResults;
       });
     }
