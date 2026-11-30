@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 137,
+  WIDGET_VERSION: 138,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.6.0",
+  version: "3.7.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -20151,8 +20151,17 @@ async function loadResource(params, onStreamResult = null) {
           //
           // 修法：這個出口也走 _resolveLazyTokens（冪等 —— 沒有 token
           // 時直接原樣返回，零額外成本）。
+          const __cacheLazyT0 = Date.now();
           const resolvedUsable = await _resolveLazyTokens(usable);
-
+          _perf.lazyResolveMs = Date.now() - __cacheLazyT0;
+          _perf.totalMs = Date.now() - _perf.loadStart;
+          _perf.resultCount = Array.isArray(resolvedUsable) ? resolvedUsable.length : 0;
+                    try {
+            Promise.resolve(Widget.storage.set(
+              'ethanvod_last_perf',
+              JSON.stringify({ ..._diagSnapshot, perf: _perf })
+            )).catch(() => {});
+          } catch (_) {}
           return resolvedUsable;
         }
       }
