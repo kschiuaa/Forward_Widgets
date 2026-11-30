@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 127,
+  WIDGET_VERSION: 128,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.1.0",
+  version: "3.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19150,6 +19150,91 @@ function wrapM3U8WithFilter(url, hint) {
   return finalUrl;
 }
 
+/**
+ * ★★ 直接 TMDb ID 快路徑（Skip /search）★★
+ *
+ * Rex 詳情頁在 params.id 裡帶的是 `tmdb:<id>`，TMDb ID 已經是精確識別碼，
+ * 完全不需要再用片名打 /search/{movie|tv} 去猜是哪一部。
+ * 這裡直接用同一個 ID 取 /translations（約 1 個 RTT），把結果寫進既有的
+ * alias cache，讓下游完全跳過 title-based search。
+ *
+ * 安全設計：
+ *   - 只接受 params.tmdbId / params.tmdb_id / params.id 的 `tmdb:<digits>`
+ *     形式；link 裡的 search:<title> 不含 ID，不能拿來猜。
+ *   - type 以 Rex 傳入的為準；film 時只查 /movie，series 時只查 /tv。
+ *   - 不知道 type 時先查 movie，再查 tv（只有在 movie 無資料時才補查）。
+ *   - 任何 API 錯誤都返回值空陣列，下游退回原有片名搜尋（零風險）。
+ */
+function _extractDetailTmdbId(params, metaId) {
+  const candidates = [
+    [params?.tmdbId, true],
+    [params?.tmdb_id, true],
+    [metaId, false],
+    [params?.id, false],
+  ];
+  for (const [raw, explicitTmdb] of candidates) {
+    if (raw == null) continue;
+    const s = String(raw).trim();
+    let m = s.match(/^tmdb:(\d+)/i);
+    if (m) return m[1];
+    m = s.match(/^tmdb-(\d+)(?:[-:]|$)/i);
+    if (m) return m[1];
+    // 裸數字只接受明確名為 tmdbId 的欄位；params.id 可能是 catalog id。
+    if (explicitTmdb && /^\d{1,10}$/.test(s)) return s;
+  }
+  return null;
+}
+
+async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
+  if (!CONFIG.TMDB?.ENABLED || !CONFIG.TMDB?.API_KEY || !tmdbId) return false;
+  const tmdbTypes = (type === 'movie' || type === 'tv') ? [type] : ['movie', 'tv'];
+  const allTitles = [];
+  const seen = new Set();
+  let resolvedType = null;
+  for (const tmdbType of tmdbTypes) {
+    const titles = await _fetchTmdbRegionTitles(tmdbId, tmdbType);
+    if (titles.length) {
+      resolvedType = tmdbType;
+      for (const t of titles) {
+        const key = normalizeForMatching(t);
+        if (key && !seen.has(key)) { seen.add(key); allTitles.push(t); }
+      }
+      break;
+    }
+    // movie 查不到才試 tv；明確 type 時不查另一型別。
+  }
+  if (!allTitles.length) {
+    console.log(`[TMDB-direct] no translations for ${tmdbId} (${type}); fallback to title search`);
+    return false;
+  }
+
+  const baseName = String(targetInfo.baseName || '').trim();
+  const cacheKey = _tmdbAliasKey(baseName, type);
+  targetInfo._tmdbAliasSearchQuery = true;  // 禁止下游再跑 /search
+  targetInfo._aliasSearchQuery = allTitles.find(t => convertChinese(t, false) === t && t !== baseName)
+    || allTitles.find(t => t !== baseName)
+    || allTitles[0];
+  targetInfo._aliasCandidates = allTitles.filter(t => t !== targetInfo._aliasSearchQuery);
+  if (targetInfo._aliasCandidates.length && allTitles.includes(baseName) && targetInfo._aliasCandidates.indexOf(baseName) < 0) {
+    targetInfo._aliasCandidates.push(baseName);
+  }
+  targetInfo._aliasOwnCandidates = [...allTitles];
+  targetInfo._originalSearchQuery = baseName;
+  targetInfo._altBaseNames = [baseName, ...allTitles];
+  _tmdbRegionTitleScope = cacheKey;
+  _tmdbPrimaryRegionId = null;
+  _tmdbRegionTitleSetByScope.set(cacheKey, new Set(allTitles.map(normalizeForMatching).filter(Boolean)));
+  _tmdbPrimaryRegionTitleSetByScope.set(cacheKey, new Set(allTitles.map(normalizeForMatching).filter(Boolean)));
+  _tmdbPrimaryTitleMap.set(cacheKey, new Set(allTitles.map(normalizeForMatching).filter(Boolean)));
+  _tmdbAliasCache.set(cacheKey, { aliases: allTitles, ts: Date.now() });
+  _tmdbOwnAliasMap.set(`${baseName}|${type}`, [...allTitles]);
+  if (Widget?.storage?.set) {
+    try { Promise.resolve(Widget.storage.set(cacheKey, JSON.stringify({ aliases: allTitles, ts: Date.now() }), CONFIG.TMDB.CACHE_TTL)).catch(() => {}); } catch (_) {}
+  }
+  console.log(`[TMDB-direct] id=${tmdbId} type=${resolvedType || type} → ${allTitles.join(' | ')}`);
+  return true;
+}
+
 async function loadResource(params, onStreamResult = null) {
   // REX 規範的 params.link 是 search:<title>?season=N&episode=M 格式。
   // 解析後把 metadata 套到 season / episode / type 欄位，這樣 cache key
@@ -19566,6 +19651,19 @@ async function loadResource(params, onStreamResult = null) {
   }
 
   const targetInfo = extractEnhancedInfo(seriesName, null, type);
+  // ★★ REX 詳情頁 direct-ID fast path（跳過 title-based /search）★★
+  //   只要 Rex 帶了 tmdb:<id>（或數位 tmdbId），就用 ID 直接拿 /translations。
+  //   這是唯一能同時消除 /search 延遲、且提升別名精度的路徑。
+  const _directTmdbId = _extractDetailTmdbId(params, _metaId);
+  if (_directTmdbId) {
+    try {
+      await _applyDirectTmdbAlias(targetInfo, _directTmdbId, type);
+    } catch (e) {
+      console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
+    }
+  }
+
+
   // ★ 把 type 帶進 targetInfo（jpyy 劇場版守門員要用）。
   // 條件：type 只在有效值之一時帶入，避免無效值污染。
   if (type === 'tv' || type === 'movie' || type === 'variety') {
@@ -19673,6 +19771,8 @@ async function loadResource(params, onStreamResult = null) {
   //   loadResource 與 performBatchSearch/performSmartSearch 各自呼叫一次，
   //   cache miss 時等於把整段 TMDB 流程（內含多次 API request）跑兩次，
   //   而第二次必定是純重複（此時 cache 已被第一次填好）。跳過它。
+  // ★★ direct-ID 命中時 _tmdbAliasSearchQuery 已設為 true → 這裡直接跳過
+  //   任何 /search/{type} 請求（別名已經由 /translations 精確取得）。
   if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery) {
     try {
       // ★★ v125.5：**非阻塞**啟動 → 與站方搜尋並行 ★★
