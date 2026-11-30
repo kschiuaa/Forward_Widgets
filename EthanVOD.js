@@ -2467,7 +2467,24 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //   沒有實據的候選標記 _tmdbRenameEvidence=false → 不准靠 popularity 進場。
   //   ★ 只對「字面完全不像但又不像續集」的候選做這個檢查（有實據的可能命中
   //     不會被誤殺 —— 那是真正的跨區命中，例如「鐵達尼號」→「泰坦尼克号」）。
+  let _exactShortcutHit = null;
   {
+    // ★★ 先找「字面完全命中」：這種候選不需要任何 translations 實據。
+    //   只要它通過原生的可靠命中檢查，就用它，不要再讓低分候選的
+    //   translations 把主流程拖到 4~5 秒（Forward 2.9 實測）。
+    const _exactHit = _pickBestTmdbHit(
+      (primaryPool || []).filter(r => r && r.id != null &&
+        _tmdbHitMatchScoreWithoutPop(qRaw, r) >= 0.99),
+      qRaw, type
+    );
+    if (_exactHit) {
+      console.log(`[TMDB-diag] 字面完全命中 "${_exactHit.name || _exactHit.title || _exactHit.id}" id=${_exactHit.id}，跳過完整改名實據探測`);
+      _exactShortcutHit = _exactHit;
+      // ★ 直接縮小候選池：後面的 probe 迴圈只會看到這一個命中。
+      primaryPool.length = 0;
+      primaryPool.push(_exactHit);
+    }
+
     const _probe = [];
     for (const r of (primaryPool || [])) {
       if (!r || r.id == null) continue;
@@ -2498,8 +2515,8 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     }
   }
 
-  // ★★ 挑最佳命中：片名相符度優先，續集/衍生作排除 ★★
-  const hit = _pickBestTmdbHit(primaryPool, qRaw, type);
+  // 一般路徑：若前面已找到字面完全命中就直接用它，避免多打 translations。
+  const hit = _exactShortcutHit || _pickBestTmdbHit(primaryPool, qRaw, type);
   if (!hit) {
     console.log(`[TMDB-diag] 無可靠命中，放棄別名橋接`);
     return;
@@ -4937,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.0.0",
+  version: "3.1.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
