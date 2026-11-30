@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 129,
+  WIDGET_VERSION: 136,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.4.0",
+  version: "3.5.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19649,6 +19649,32 @@ async function loadResource(params, onStreamResult = null) {
     ' tmdb_id=' + JSON.stringify(params?.tmdb_id ?? null) +
     ' id=' + JSON.stringify(params?.id ?? null) +
     ' link=' + JSON.stringify(params?.link ?? null));
+
+  // ★ 持久診斷：Rex 真正詳細頁的 widget console 未必會寫入 player.log。
+  //   把 loadResource 收到的原始 params 寫入 storage，讓使用者從真實詳情頁
+  //   觸發後能讀回，確認 Rex 是否把 tmdb id 傳進插件。
+  //   只做診斷，不影響搜尋流程；任何失敗都忽略。
+  try {
+    const _createdTmdbId = _extractDetailTmdbId(params, _metaId);
+    const _diag = {
+      ts: Date.now(),
+      widgetVersion: WidgetMetadata?.version ?? null,
+      expectedVersion: CONFIG.WIDGET_VERSION,
+      rawKeys: Object.keys(params || {}),
+      tmdbId: params?.tmdbId ?? null,
+      tmdb_id: params?.tmdb_id ?? null,
+      id: params?.id ?? null,
+      metaId: _metaId ?? null,
+      link: params?.link ?? null,
+      seriesName: params?.seriesName ?? null,
+      parsedTmdbId: _createdTmdbId,
+      params: params || {}
+    };
+    Promise.resolve(Widget.storage.set(
+      'ethanvod_last_params',
+      JSON.stringify(_diag)
+    )).catch(() => {});
+  } catch (_) {}
 
 
   // 印出 widget 版本與 _expectedSequel，方便確認實機跑的是哪一版。
