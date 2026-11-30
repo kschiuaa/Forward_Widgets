@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 139,
+  WIDGET_VERSION: 140,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.8.0",
+  version: "3.9.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -9026,14 +9026,15 @@ function _normalizeAirDateToInt(s) {
  *   - 任何錯誤 → 靜默回 null，不影響原搜尋流程
  *   - variety 在 TMDb 側一律按 tv 查（TMDb 沒有 variety 類型）
  */
-async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, maxWaitMs = 2500) {
+async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, maxWaitMs = 2500, knownTmdbId = null) {
   if (!CONFIG.TMDB?.ENABLED || !CONFIG.TMDB.API_KEY) return null;
   const base = String(baseName || '').trim();
   const sNum = Number(season), eNum = Number(episode);
   if (!base || base.length < 2) return null;
   if (!Number.isFinite(sNum) || sNum < 1 || !Number.isFinite(eNum) || eNum < 1) return null;
   const tmdbType = 'tv';
-  const cacheKey = `${base}|${sNum}|${eNum}|${tmdbType}`;
+  const knownId = String(knownTmdbId ?? '').match(/^\d+$/)?.[0] || null;
+  const cacheKey = `${knownId || base}|${sNum}|${eNum}|${tmdbType}`;
   const cached = _tmdbEpAirCache.get(cacheKey);
   if (cached && (cached.airDate !== undefined)) return cached.airDate;
   let inflight = _tmdbEpAirInFlight.get(cacheKey);
@@ -9041,26 +9042,28 @@ async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, ma
     inflight = (async () => {
       try {
         const apiKey = CONFIG.TMDB.API_KEY;
-        const searchUrlBase = (lang) =>
-          `https://api.themoviedb.org/3/search/${tmdbType}` +
-          `?api_key=${encodeURIComponent(apiKey)}` +
-          `&query=${encodeURIComponent(base)}` +
-          `&language=${encodeURIComponent(lang)}`;
-        let tmdbId = null;
-        try {
-          const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
-            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-            headers: { 'Accept': 'application/json' }
-          }).then(_unwrapHttpResponse).catch(() => null);
-          if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
-          if (!tmdbId) {
-            const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+        let tmdbId = knownId;
+        if (!tmdbId) {
+          const searchUrlBase = (lang) =>
+            `https://api.themoviedb.org/3/search/${tmdbType}` +
+            `?api_key=${encodeURIComponent(apiKey)}` +
+            `&query=${encodeURIComponent(base)}` +
+            `&language=${encodeURIComponent(lang)}`;
+          try {
+            const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
               timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
               headers: { 'Accept': 'application/json' }
             }).then(_unwrapHttpResponse).catch(() => null);
-            if (twResp?.results?.length) tmdbId = twResp.results[0]?.id || null;
-          }
-        } catch {}
+            if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
+            if (!tmdbId) {
+              const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+                timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+                headers: { 'Accept': 'application/json' }
+              }).then(_unwrapHttpResponse).catch(() => null);
+              if (twResp?.results?.length) tmdbId = twResp.results[0]?.id || null;
+            }
+          } catch {}
+        }
         if (!tmdbId) {
           _tmdbEpAirCache.set(cacheKey, { airDate: null, ts: Date.now() });
           return null;
@@ -19657,6 +19660,8 @@ async function loadResource(params, onStreamResult = null) {
     directTmdbMs: null,
     batchSearchMs: null,
     postProcessMs: null,
+    lazyResolveMs: null,
+    airDateMs: null,
     totalMs: null,
     cacheHit: false,
     resultCount: 0
@@ -19950,7 +19955,12 @@ async function loadResource(params, onStreamResult = null) {
     let _ad = null;
     try { _ad = _normalizeAirDateToInt(params?.airDate); } catch {}
     if (_ad == null && (type === 'tv' || type === 'variety') && Number.isFinite(targetEpisode) && targetEpisode > 0) {
-      _ad = await getTMDBEpisodeAirDateBlocking(targetInfo.baseName, type, targetSeason, targetEpisode, 2500);
+      const __airT0 = Date.now();
+      _ad = await (getTMDBEpisodeAirDateBlocking(
+          targetInfo.baseName, type, targetSeason, targetEpisode, 2500,
+          params?._directTmdbId ?? params?.tmdbId ?? params?.tmdb_id ?? null
+        ));
+      if (typeof _perf !== 'undefined' && _perf) _perf.airDateMs = Date.now() - __airT0;
     }
     targetInfo._targetAirDate = _ad;
     if (_ad) console.log(`📅 TMDb air_date 對齊: S${targetSeason}E${targetEpisode} → ${_ad}`);
@@ -22399,7 +22409,10 @@ async function performSmartSearch(params, onStreamResult) {
     let _ad = null;
     try { _ad = _normalizeAirDateToInt(params?._targetAirDate); } catch {}
     if (_ad == null && (type === 'tv' || type === 'variety') && Number.isFinite(targetEpisode) && targetEpisode > 0) {
-      _ad = await getTMDBEpisodeAirDateBlocking(targetInfo.baseName, type, targetSeason, targetEpisode, 2500);
+      _ad = await (getTMDBEpisodeAirDateBlocking(
+          targetInfo.baseName, type, targetSeason, targetEpisode, 2500,
+          params?._directTmdbId ?? params?.tmdbId ?? params?.tmdb_id ?? null
+        ));
     }
     targetInfo._targetAirDate = _ad;
     if (_ad) console.log(`📅 TMDb air_date 對齊(stream): S${targetSeason}E${targetEpisode} → ${_ad}`);
@@ -22645,7 +22658,10 @@ async function performBatchSearch(params) {
     let _ad = null;
     try { _ad = _normalizeAirDateToInt(params?._targetAirDate); } catch {}
     if (_ad == null && (type === 'tv' || type === 'variety') && Number.isFinite(targetEpisode) && targetEpisode > 0) {
-      _ad = await getTMDBEpisodeAirDateBlocking(targetInfo.baseName, type, targetSeason, targetEpisode, 2500);
+      _ad = await (getTMDBEpisodeAirDateBlocking(
+          targetInfo.baseName, type, targetSeason, targetEpisode, 2500,
+          params?._directTmdbId ?? params?.tmdbId ?? params?.tmdb_id ?? null
+        ));
     }
     targetInfo._targetAirDate = _ad;
     if (_ad) console.log(`📅 TMDb air_date 對齊(batch): S${targetSeason}E${targetEpisode} → ${_ad}`);
