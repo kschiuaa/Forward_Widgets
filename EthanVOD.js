@@ -1120,6 +1120,28 @@ async function getTMDBAliasesBlocking(baseName, type, maxWaitMs = 1500) {
   // inflightP 內 Widget.http.get 自帶 REQUEST_TIMEOUT（2500ms），
   // 所以最壞 ~2.5s 一定返回 —— 不卡死，也不餓死 I/O。
   const startTs = Date.now();
+
+  // ★★ v128 協定修正：Forward 2.8 的 Widget.http.get 忽略 options.timeout，
+  //    實際以底層 40s request timeout 收尾（user log 實測 40893ms）。
+  //    因此這裡不依赖 Widget timeout；用 HTTP layer 自己 AbortController 限時。
+  //    保留 inflight fetch 繼續背景跑並寫 cache，別名功能完全不關掉。
+  const _deadlineMs = Math.max(1, Number(maxWaitMs) || 1500);
+  const _aliasDeadlineP = new Promise((resolve) => {
+    const _start = Date.now();
+    const _tick = () => {
+      const _a = (_tmdbAliasCache.get(cacheKey)?.aliases) || [];
+      if (_a.length || Date.now() - _start >= _deadlineMs) {
+        return resolve({ kind: 'deadline', aliases: _a });
+      }
+      // 讓出 I/O：一個 macrotask 後再檢查 cache / deadline，
+      // 不用無限 microtask busy-loop（那只會餓死 Widget.http.get 回調）。
+      if (typeof setImmediate === 'function') setImmediate(_tick);
+      else if (typeof setTimeout === 'function') setTimeout(_tick, 10);
+      else queueMicrotask(_tick);
+    };
+    _tick();
+  });
+
   const timeoutSig = _timeoutSignal(maxWaitMs);
   const timeoutP = timeoutSig.promise.then(() => {
     console.log(`[TMDB-diag] getTMDBAliasesBlocking: timeoutP fired after ${Date.now() - startTs}ms`);
@@ -1137,7 +1159,7 @@ async function getTMDBAliasesBlocking(baseName, type, maxWaitMs = 1500) {
     return { kind: 'inflight', aliases: [] };
   });
 
-  const result = await Promise.race([inflightDoneP, timeoutP]);
+  const result = await Promise.race([inflightDoneP, _aliasDeadlineP, timeoutP]);
   // race 已定案 → 清掉 timeout 計時器，避免留下無用的 pending timer
   timeoutSig.cancel();
   if (CONFIG.TMDB.VERBOSE) {
@@ -4901,7 +4923,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.8.0",
+  version: "2.9.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -21178,6 +21200,9 @@ async function tryExpandWithTMDBAliases(targetInfo, type) {
  *     全部不變 → 輸出逐字相同。
  */
 function _startTmdbAliasExpandAsync(targetInfo, type) {
+  // ★★ Forward 2.8：別名查詢本身不能因為 runtime 沒有 timer 而被跳過。
+  //   即使 getTMDBAliasesBlocking 在 6s 內沒拿到結果，背景 fetch  still
+  //   會繼續把 cache 寫好；下次進場可由 _preload/storage 立即命中。
   try {
     return Promise.resolve()
       .then(() => tryExpandWithTMDBAliases(targetInfo, type))
@@ -23139,6 +23164,9 @@ async function performBatchSearch(params) {
     // → 所以這段在 await _aliasPromise **之後**才跑。
     //
     // ★ 關鍵：第 1 波（原始詞）已經在 await 之前組好並發出 → 與 TMDb 重疊。
+    // ★★ Forward 2.8 別名不死：別名在背景跑，站方原始詞先出發；
+    //    若別名在 6 秒內回來 → 補搜別名；若逾時 → 仍保留 timeout 後才回的 cache，
+    //    讓下一次進場/切集能立刻吃到，而不是把別名功能永久關掉。
     const _aliasReady = (async () => {
       // ★★ v125.5：別名結果從 promise 的 resolve 值取 ★★
       //   （下游 targetInfo 是 rebuild 的 → 看不到上游物件上的欄位）
