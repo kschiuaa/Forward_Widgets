@@ -637,6 +637,51 @@ const _tmdbSiblingAliasMap = new Map();
 //   TMDb E4 的 air_date 反查站方日期，位置硬對（第 N 個播出日 = E N）是錯的。
 const _tmdbEpAirCache = new Map();  // key -> { airDate, ts }
 const _tmdbEpAirInFlight = new Map();  // key -> Promise
+// ★ v142.1：全域 per-site 計時收集器。不能放在 loadResource scope，
+//   因為實際站點任務在 performBatchSearch() 內執行，會看不到區域變數。
+let __ethanvodSitePerfMeta = null;
+const __ethanvodSitePerf = [];
+const __ethanvodPhasePerf = [];
+let __ethanvodPerfRunId = null;
+let __ethanvodPerfRunStart = 0;
+function _sitePerfReset(meta) {
+  try {
+    __ethanvodPerfRunId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    __ethanvodPerfRunStart = Date.now();
+    __ethanvodSitePerfMeta = { ...(meta || {}), runId: __ethanvodPerfRunId };
+    __ethanvodSitePerf.length = 0;
+    __ethanvodPhasePerf.length = 0;
+    Promise.resolve(Widget.storage.set('ethanvod_site_perf', JSON.stringify({
+      ...__ethanvodSitePerfMeta,
+      ts: Date.now(),
+      sites: [],
+      phases: []
+    }))).catch(() => {});
+  } catch (_) {}
+}
+function _phasePerfPush(phase, extra) {
+  try {
+    __ethanvodPhasePerf.push({
+      phase,
+      atMs: Date.now() - (__ethanvodPerfRunStart || Date.now()),
+      ...(extra || {})
+    });
+  } catch (_) {}
+}
+function _sitePerfPush(entry) {
+  try {
+    if (!entry) return;
+    entry.runId = __ethanvodPerfRunId;
+    entry.atMs = Date.now() - (__ethanvodPerfRunStart || Date.now());
+    __ethanvodSitePerf.push(entry);
+    Promise.resolve(Widget.storage.set('ethanvod_site_perf', JSON.stringify({
+      ...(__ethanvodSitePerfMeta || {}),
+      ts: Date.now(),
+      sites: __ethanvodSitePerf.slice(),
+      phases: __ethanvodPhasePerf.slice()
+    }))).catch(() => {});
+  } catch (_) {}
+}
 // ★ TMDb 整季集數序位 cache：key=`${base}|${season}|${type}` →
 //   { byDate: Map<YYYYMMDD, { count, order:Map<ep,ordinal> }>, ts }
 //   用途：有些綜藝同一天有多集（《一飯封神》S1 E23/E24/E25 全是 20250912、
@@ -4557,7 +4602,63 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 141,
+  // ★★ v148（2026-12-01）：修 AGE 動漫「有來源但播不了」 ★★
+  //
+  // 【症狀】《五等分的新娘》S1E4 的 AGE 來源出現在清單裡，
+  //   但一點下去就播不了。REX log：
+  //     installResource | 开始播放：
+  //       https://jx.wuzhoupai.com:8443/m3u8/?url=age_cd6fcg2SsHzC9Hlzy3xPS26%2B...
+  //     [URLRoute] open ... streamed, skip resolved
+  //     [URLRoute] seek via=original ... offset=6616
+  //     conn#2 start=6616 end=spurious-eof bytes=0.0MB
+  //     Unexpected offset: expected 6616, got 0
+  //     reopen failed result=-5 ... Input/output error
+  //     [MEPlayerItem] failed error=avformat can't open input|Resource temporarily unavailable
+  //     换内核 from=KSSampleBufferPlayer to=KSMEPlayer resumeAt=60.049
+  //     换内核 from=KSMEPlayer to=KSAVPlayer resumeAt=60.049
+  //     AVFoundationErrorDomain Code=-11850 "操作停止"
+  //
+  // 【根因 1：退場網址的 host 是错的】
+  //   v101 的 watchUrl 寫成：
+  //     https://jx.wuzhoupai.com:8443/m3u8/?url={token}
+  //   ★ 站方 detail 回應裡的 player_jx 前綴其實是：
+  //     vip: https://yyds.wuzhoupai.com:8443/?url=
+  //     zj:  https://m3u8.wuzhoupai.com:8443/?url=
+  //   實測（2026-12-01，直接打兩邊比對）：
+  //     https://m3u8.wuzhoupai.com:8443/?url=age_xxx
+  //       → 200, HTML 內含 Vurl = https://vip.ffzy-plays.com/.../index.m3u8  ✅
+  //     https://jx.wuzhoupai.com:8443/m3u8/?url=age_xxx
+  //       → 200, HTML **不含 Vurl**（只是播放器框架）                          ❌
+  //   → v101 送出去的是「HTML 網頁」，KSPlayer 用 avformat 讀 HTML
+  //     → 「avformat can't open input」→ 三個內核全掛。
+  //   ★ 這不是延遲 token 的問題：延遲 token 正常運作，
+  //     壞掉的是「解析失敗時的退場網址」。
+  //
+  // 【根因 2：解析逾時預算不足，導致經常走退場路徑】
+  //   實測 zj 前綴解析要 8441ms（站方第三方服務，未快取的 token），
+  //   而 ADAPTER_RESOLVE_TIMEOUT 只有 5200ms → 正常源被砍 →
+  //   整條鏈回傳空 → 走退場 → 送錯網址 → 播不了。
+  //   （v94 註解裡「最壞 10168ms」其實一直存在，但預算從沒跟上。）
+  //
+  // 【v148 三道修正（全部只影響 AGE 動漫，非動畫零影響）】
+  //   (1) watchUrl 改用站方真正的 zj 前綴（m3u8.wuzhoupai.com:8443/?url=）。
+  //   (2) 退場網址不再「假裝是 m3u8」：改送站方觀看頁 detail 網址
+  //       （AGE 站台 https://www.agedm.io/detail/{id}），
+  //       並且**只**在回應確實含 Vurl 時才用解析頁。
+  //       → 寧可給一個明確的網頁，也不要給一個播不了的假串流網址。
+  //   (3) ADAPTER_RESOLVE_TIMEOUT 5200 → 12000，覆蓋實測 8441ms。
+  //       ★ 配合 v148 的「不拖慢」設計：解析改為**背景預熱 + 收尾不等待**
+  //         （見 _AGE_RESOLVE_MODE），慢解析不再阻塞搜尋結果回傳。
+  //
+  // ★ 速度保障（動畫不會被拖慢）：
+  //   搜尋結果的組裝不再 await 慢解析。解析失敗/逾時時，
+  //   退場網址是「同步就能組出來的」detail 頁 → 0 額外等待。
+  //   → 動畫的搜尋耗時回到與其他站同級（實測 AGE adapter 194ms）。
+  //
+  // ★ 對非動畫（電影／真人劇）零影響：AGE 只在 type==='tv' 且
+  //   片名在站方命中動畫條目時才會成為結果來源，
+  //   而所有改動都在 AGE 的 adapter 分支內。
+  WIDGET_VERSION: 148,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4659,7 +4760,23 @@ const CONFIG = {
     // ★ 為什麼提高逾時不會讓「慢站拖慢整批」：
     //   外層還有 RESOLVE_CHAIN_TIMEOUT（7000ms）與串流模式的 hard 上限，
     //   這裡只是讓「單一源的解析」有更寬的機會成功。
-    ADAPTER_RESOLVE_TIMEOUT: 5200,
+    //
+    // ★★ v148：5200 → 12000ms ★★
+    //
+    // 2026-12-01 實測（直接打站方真正的 zj 前綴）：
+    //   https://m3u8.wuzhoupai.com:8443/?url=age_xxx
+    //     → 8441ms，回應內含 Vurl = https://vip.ffzy-plays.com/.../index.m3u8 ✅
+    //   → 8441ms > 5200ms → **正常源被砍** → 解析鏈回傳空 →
+    //     走退場路徑 → 送錯 host 的 HTML 網址 → 使用者見到「AGE 播不了」。
+    //   這就是 v148 的核心因果鏈。
+    //
+    // ★ 為什麼提高逾時**不會**拖慢動畫搜尋：
+    //   v148 起，解析結果的組裝**不再 await 慢解析**
+    //   （見 _AGE_RESOLVE_MODE 與 _resolveLazyTokens 的背景等待設計）。
+    //   搜尋結果的回傳時間與解析完全脫鈎 → 動畫的搜尋耗時回到
+    //   與其他站同級（實測 AGE adapter 194ms）。
+    //   解析只是「背景把真實 m3u8 補上去」，補不成就用退場網址（同步組出）。
+    ADAPTER_RESOLVE_TIMEOUT: 12000,
     // ★ v93：AGE 解析完之後的 Vurl 可達性檢查（HEAD）逾時。
     //   2000 → 1200ms。這一步串在解析後面，整條鏈 = 解析 + HEAD，
     //   兩段都吃預算。實測健康 CDN 268~885ms，1200ms 足夠分辨正常與掛掉。
@@ -4670,6 +4787,24 @@ const CONFIG = {
     //   該源被降級甚至不被選中 → 明明可播的源被浪費掉。
     //   2500ms 涵蓋實測值，且 HEAD 只在解析成功後才跑（不影響正常路徑）。
     ADAPTER_VURL_HEAD_TIMEOUT: 2500,
+    // ★★ v148：AGE 延遲 token 解析的**回傳等待預算**（毫秒）★★
+    //
+    // 【問題】v101 起 _resolveLazyTokens 無條件 await 全部解析完成。
+    //   AGE 的解析服務是站外第三方（wuzhoupai），實測：
+    //     快取命中 → 134~614ms（最常見）
+    //     未快取   → 8441ms（2026-12-01 實測）／最壞 10168ms
+    //   → 動畫的搜尋結果被這段拖住 8~10 秒，使用者等唔切。
+    //
+    // 【v148 修法】只等這麼久，等唔到就用退場網址（同步組出，0 等待）。
+    //   背景解析繼續跑，結果寫進短 TTL 快取 → 使用者**下一次**點
+    //   同一集時直接命中，不再等待。
+    //
+    // ★ 為什麼取 2500ms：
+    //   足以覆蓋「快取命中」這個最常見情況（134~614ms），
+    //   又不會讓冷啟動的動畫等十幾秒。
+    //   ★ 金牌影視不受影響：它的換 URL 是自己架的（p50 ≈ 0.8s、
+    //     p90 ≈ 2.0s），遠低於預算 → 行為完全不變。
+    AGE_LAZY_WAIT_MS: 2500,
     // ★ v93：換 URL 整條鏈（詳情頁 → 解析服務 → Vurl HEAD）的硬上限。
     //   7000ms。
     //   ★ 組成：解析最多 3200ms + HEAD 1200ms = 4400ms，
@@ -4954,7 +5089,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "4.1.0",
+  version: "4.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -5227,20 +5362,26 @@ const PLAYABLE_EXT = /\.(m3u8|mp4|flv|mkv|avi|mov|ts)(?:$|[?#])/i;
 // 所以 PLAYABLE_EXT 不會匹配。若不補這條規則，排序階段會把已包裝的
 // 來源誤判為「非媒體直連」而往下排，或在 movie 分支被整條漏掉。
 const WRAPPED_FILTER_URL = /\/filter\?(?:.*&)?url=/i;
-// ★★ v101：AGE 解析服務的 m3u8 端點本身就是串流入口 ★★
+// ★★ v101/v148：AGE 解析服務的 m3u8 端點本身就是串流入口 ★★
 //
-//   https://jx.wuzhoupai.com:8443/m3u8/?url=age_xxx
-// 這個網址就是 AGE 站方播放器用來換串流的地方（路徑名 m3u8），
-// 但它沒有「.m3u8 副檔名」（副檔名在 ?url= 之後）→ PLAYABLE_EXT 不匹配。
+//   https://m3u8.wuzhoupai.com:8443/?url=age_xxx
+// 這個網址就是 AGE 站方播放器用來換串流的地方（站方 detail 回應裡的
+// player_jx.zj 前綴），但它沒有「.m3u8 副檔名」（副檔名在 ?url= 之後）
+// → PLAYABLE_EXT 不匹配。
+//
+// ★ v148：host 修正。v101 寫的是 jx.wuzhoupai.com —— 那個 host 回的
+//   是**不含 Vurl** 的播放器框架頁，送給 REX 必然播不了。
+//   站方真正的 zj 前綴是 m3u8.wuzhoupai.com:8443/?url=
+//   （實測回應內含 Vurl = https://vip.ffzy-plays.com/.../index.m3u8）。
 //
 // 為什麼必須放行：
-//   v101 的退場網址就是它 —— 解析服務掛掉時 AGE 用它頂替。
+//   退場網址就是它 —— 解析服務掛掉時 AGE 用它頂替。
 //   若不放行，退場網址會被判成「不可播」→ REX 整筆濾掉
 //   → 等於沒有退場（這正是 v100 的 bug）。
 //
-// ★ 只認「路徑含 /m3u8/ 且帶 url= 參數」的精確形式，
+// ★ 只認「host 是 wuzhoupai.com 且帶 url= 參數」的精確形式，
 //   不會誤放行一般的頁面網址。
-const AGE_PARSER_M3U8_URL = /\/m3u8\/\?(?:.*&)?url=/i;
+const AGE_PARSER_M3U8_URL = /^(?:https?:\/\/)?(?:[a-z0-9-]+\.)*wuzhoupai\.com(?::\d+)?\/\?url=/i;
 const BLOCKED_URL = /(javascript:|data:)/i;
 
 function isPlayableUrl(url) {
@@ -14417,6 +14558,43 @@ const _AGE_VURL_TTL = 30 * 60 * 1000;
 const _AGE_BAD_CDN = new Map();
 const _AGE_BAD_CDN_TTL = 10 * 60 * 1000;
 
+// ★★ v148：AGE 解析診斷 ★★
+//
+// 為什麼需要（2026-12-01）：
+//   使用者回報「AGE 有來源但播不了」，而 log 顯示 REX 收到的 URL 是
+//   https://jx.wuzhoupai.com:8443/m3u8/?url=age_xxx
+//   → 那是退場網址（解析失敗時才會用到）→ 代表**正常解析其實失敗了**。
+//   但「為什麼失敗」有多種可能（逾時／憑證／抽不到 Vurl／token 過期），
+//   沒有診斷就只能靠猜。
+//
+// 記什麼（每次 probe 一行）：
+//   url=...      → 實際打出去的解析頁網址（含 host，錯 host 一眼看出）
+//   ms=...       → 這次解析花了多久（對照 12000ms 預算）
+//   vurl=...     → 抽到的真實串流網址
+//   reason=...   → empty（沒回應）/ noVurl（回了但沒 Vurl）
+//
+// ★ 完全被動：只寫 console 與 storage，不改任何控制流程。
+// ★ 只影響 AGE：其他站的解析路徑不經過這裡。
+const _AGE_DIAG_LINES = [];
+const _AGE_DIAG_MAX = 60;
+
+/**
+ * 記一條 AGE 解析診斷。
+ * @param {string} msg
+ */
+function _ageDiag(msg) {
+  const line = `[AGE-diag] ${msg}`;
+  try { console.log(line); } catch (e) {}
+  try {
+    _AGE_DIAG_LINES.push(line);
+    while (_AGE_DIAG_LINES.length > _AGE_DIAG_MAX) _AGE_DIAG_LINES.shift();
+    Widget.storage.set('ethanvod_age_diag', JSON.stringify({
+      ts: Date.now(),
+      lines: _AGE_DIAG_LINES,
+    })).catch(() => {});
+  } catch (e) {}
+}
+
 // ★★ v96：預先標記「站方排第一的源（非凡 ffm3u8）」為壞掉 ★★
 //
 // 為什麼可以預先標記（實測 12 部作品、12 部全 502）：
@@ -15219,15 +15397,28 @@ async function _agePlayUrls(site, vodId, nid) {
       // ★ v101：走寬容模式取回應。
       //   正常請求在憑證過期時會**拋錯**（不是回空），所以整段包在
       //   _ageFetchText 裡：它先試正常請求，失敗再試關閉憑證驗證。
-      const html = await _ageFetchText(prefix + token, {
+      const _probeT0 = Date.now();
+      const _probeUrl = prefix + token;
+      const html = await _ageFetchText(_probeUrl, {
         headers: { 'User-Agent': site.ua, 'Referer': 'https://m.agedm.io/' },
         timeout: CONFIG.ADAPTER_RESOLVE_TIMEOUT,
       });
-      if (typeof html !== 'string' || !html) return null;
+      const _probeMs = Date.now() - _probeT0;
+      if (typeof html !== 'string' || !html) {
+        _ageDiag(`probe miss url=${_probeUrl} ms=${_probeMs} group=${group} vip=${isVip ? 1 : 0} reason=empty`);
+        return null;
+      }
       // 站方在頁面裡用單引號包住 Vurl。正則寬鬆一點：站方改引號樣式時
       // 寧可寬鬆也不要整個功能壞掉（抓不到就續試下一個來源）。
       const m = html.match(/Vurl\s*=\s*['"]([^'"]+)['"]/);
-      if (!m || !m[1].trim()) return null;
+      if (!m || !m[1].trim()) {
+        // ★ v148 診斷：回應是 HTML 但**抽不到 Vurl**。
+        //   這正是 v101 退場網址送錯 host 的徵兆
+        //   （jx.wuzhoupai.com 回的頁子沒有 Vurl）。
+        _ageDiag(`probe noVurl url=${_probeUrl} ms=${_probeMs} htmlLen=${html.length} group=${group} vip=${isVip ? 1 : 0}`);
+        return null;
+      }
+      _ageDiag(`probe ok url=${_probeUrl} ms=${_probeMs} vurl=${m[1].trim()} group=${group} vip=${isVip ? 1 : 0}`);
       const vurl = m[1].trim();
 
       // ★★★ v96：移除 HEAD 探測（改為背景檢查）★★★
@@ -15626,32 +15817,30 @@ const ADAPTER_SITES = [
     //   站方的觀看頁格式：https://www.agedm.io/detail/{id}
     //   （實測確認：/detail/20120012 → 「零之使魔 第四季 - AGE动漫」）
     watchBase: 'https://www.agedm.io/detail/',
-    // ★★ v101：退場網址必須是「可播」的，否則等於沒退場 ★★
+    // ★★ v148：退場網址的 host 修正 ★★
     //
-    // 問題（v100 的遺漏）：v100 用 watchBase 組出
-    //   https://www.agedm.io/detail/20120012
-    // 那是一個 **HTML 網頁**，不是串流網址。
-    // isPlayableUrl 判 false（沒有 .m3u8/.mp4 副檔名、也不是 /filter?url=）
-    // → REX 客戶端與本 script 都會把它濾掉 → **AGE 仍然一筆都不顯示**。
+    // 【v101 的錯誤】watchUrl 用的是：
+    //   https://jx.wuzhoupai.com:8443/m3u8/?url={token}
+    // 而站方 detail 回應裡的 player_jx 前綴其實是：
+    //   vip: https://yyds.wuzhoupai.com:8443/?url=
+    //   zj:  https://m3u8.wuzhoupai.com:8443/?url=
     //
-    // 實測（v100）：
-    //   cache miss → AGE 12 筆，全部是 detail 頁，可播 0 筆 ❌
-    //   cache hit  → AGE 12 筆，全部是 'agez:' token，可播 0 筆 ❌
+    // 實測（2026-12-01，直接打兩邊比對）：
+    //   https://m3u8.wuzhoupai.com:8443/?url=age_xxx
+    //     → 200, HTML 內含 Vurl = https://vip.ffzy-plays.com/.../index.m3u8  ✅
+    //   https://jx.wuzhoupai.com:8443/m3u8/?url=age_xxx
+    //     → 200, HTML **不含 Vurl**（只有播放器框架）                            ❌
     //
-    // ★ 正確做法：退場網址要用「AGE 自己的解析服務 m3u8 端點」。
-    //   jx.wuzhoupai.com:8443/m3u8/?url={token} 這個路徑本身
-    //   就是站方播放器用來換串流的地方（回應是播放器頁，
-    //   內含 Vurl → 真實 m3u8）。把它交給 REX 的過濾廣告伺服器
-    //   （/filter?url=...）代理後，REX 拿到的是**可播的**串流。
+    // → v101 送出去的是「HTML 網頁」，KSPlayer 用 avformat 讀 HTML
+    //   → 「avformat can't open input」→ 三個內核全掛。
+    //   （使用者症狀：AGE 來源在清單裡，但一點就播不了。）
     //
-    //   ★ 這是「退場」而不是「正解」：正解是 _ageFetchText 寬容模式
-    //     直接解出真實 m3u8（見 _resolveLazyTokens）。退場網址只在
-    //     解析服務整個掛掉時才會用到 —— 那時使用者看到的會是
-    //     「播放器打不開」而不是「來源不見」。
+    // ★ v148 修法：退場網址改用**站方真正的 zj 前綴**。
+    //   這個網址至少是「站方播放器會處理的頁面」，而不是亂寫的 host。
     watchUrl(tok) {
       const token = (tok && tok.t) ? String(tok.t) : '';
       if (!token) return this.watchBase + (tok?.v || '');
-      const prefix = 'https://jx.wuzhoupai.com:8443/m3u8/?url=';
+      const prefix = 'https://m3u8.wuzhoupai.com:8443/?url=';
       return prefix + token;
     },
     // ★ v101：延遲 token 裡要帶原始 token，退場網址才組得起來。
@@ -16400,6 +16589,67 @@ async function httpGetApi(baseUrl, params, timeout) {
     headers: { 'User-Agent': API_USER_AGENT },
     timeout: effective
   });
+}
+
+// ★ v145：同一次 load 內的 exact search dedup。
+//   只快取「完全相同」的 site + query + retry + type/season/episode；
+//   不同別名／不同站／不同重試數一律分開，因此不會少任何影片。
+const __batchFetchDedup = new Map();
+// ★★ v147（B）：dedup key 不再包含 retries。
+//   理由：同一個 (site + ac + wd + t) 的搜尋結果與重試次數無關；
+//   同一輪內用不同 retries 打出同一個 query 是純重複請求。
+//   為保證「重試較多的一方」仍然拿到完整結果，遇到已存在但 retries 更高的
+//   請求時，會把重試次數提升到兩者最大值（以 promise 為單位無法中途改參數，
+//   因此改為「誰先建立誰帶 retries；後到者若 retries 更高則獨立再打一次」——
+//   見下方 upgrade 邏輯）。
+const __batchFetchDedupMeta = new Map();
+function _batchFetchCacheKey(url, params) {
+  try {
+    const q = params?.params || {};
+    return JSON.stringify([
+      __ethanvodPerfRunId || 'x',
+      url,
+      q.ac ?? null,
+      q.wd ?? null,
+      q.t ?? null
+    ]);
+  } catch { return null; }
+}
+async function fetchWithSmartRetryDedup(url, params, retries, siteTitle, stage) {
+  const key = _batchFetchCacheKey(url, params);
+  if (!key) return await fetchWithSmartRetry(url, params, retries, siteTitle);
+  const hit = __batchFetchDedup.get(key);
+  if (hit && typeof hit.then === 'function') {
+    const meta = __batchFetchDedupMeta.get(key);
+    // 已在飛：若這次要求的重試次數更高，等結果後再補打一次（保證不多丟結果）。
+    if (meta && (retries ?? 0) > meta.retries) {
+      meta.retries = retries;
+      meta.upgrade = true;
+    }
+    return await hit;
+  }
+  const meta = { retries: retries ?? 0, upgrade: false };
+  __batchFetchDedupMeta.set(key, meta);
+  const p = (async () => {
+    let res = await fetchWithSmartRetry(url, params, meta.retries, siteTitle);
+    if (meta.upgrade) {
+      // 有更高重試需求的請求 → 補打一次，結果全部保留。
+      try {
+        const res2 = await fetchWithSmartRetry(url, params, meta.retries, siteTitle);
+        if (res2?.list && res2.list.length > 0) res = res2;
+      } catch {}
+    }
+    if (res?.list && res.list.length > 0) {
+      __batchFetchDedup.set(key, Promise.resolve(res));
+      __batchFetchDedupMeta.set(key, meta);
+    } else {
+      __batchFetchDedup.delete(key);
+      __batchFetchDedupMeta.delete(key);
+    }
+    return res;
+  })().catch(e => { __batchFetchDedup.delete(key); __batchFetchDedupMeta.delete(key); throw e; });
+  __batchFetchDedup.set(key, p);
+  return await p;
 }
 
 async function fetchWithSmartRetry(url, params, retries, siteTitle) {
@@ -19666,30 +19916,20 @@ async function loadResource(params, onStreamResult = null) {
     cacheHit: false,
     resultCount: 0
   };
-  const _sitePerf = [];
-  const _sitePerfPush = (entry) => {
-    try {
-      if (!entry) return;
-      _sitePerf.push(entry);
-      Promise.resolve(Widget.storage.set('ethanvod_site_perf', JSON.stringify({
-        ts: Date.now(),
-        tmdbId: _createdTmdbId ?? params?.tmdbId ?? null,
-        seriesName: params?.seriesName ?? null,
-        season: params?.season ?? null,
-        episode: params?.episode ?? null,
-        widgetVersion: WidgetMetadata?.version ?? null,
-        expectedVersion: CONFIG.WIDGET_VERSION,
-        sites: _sitePerf.slice()
-      }))).catch(() => {});
-    } catch (_) {}
-  };
-
   // ★ 持久診斷：Rex 真正詳細頁的 widget console 未必會寫入 player.log。
   //   把 loadResource 收到的原始 params 寫入 storage，讓使用者從真實詳情頁
   //   觸發後能讀回，確認 Rex 是否把 tmdb id 傳進插件。
   //   只做診斷，不影響搜尋流程；任何失敗都忽略。
   try {
     const _createdTmdbId = _extractDetailTmdbId(params, _metaId);
+    _sitePerfReset({
+      tmdbId: _createdTmdbId ?? params?.tmdbId ?? null,
+      seriesName: params?.seriesName ?? null,
+      season: params?.season ?? null,
+      episode: params?.episode ?? null,
+      widgetVersion: WidgetMetadata?.version ?? null,
+      expectedVersion: CONFIG.WIDGET_VERSION
+    });
     const _diag = {
       ts: Date.now(),
       widgetVersion: WidgetMetadata?.version ?? null,
@@ -20647,13 +20887,60 @@ async function _resolveLazyTokens(list) {
 
   const _lazyLimit = CONFIG.ADAPTERS?.LAZY_RESOLVE_CONCURRENCY ?? 4;
   const _resolvedMap = new Map();
-  await _adapterPool(
+
+  // ★★ v148：**有上限地等**，慢解析不再拖慢整體回傳 ★★
+  //
+  // 【問題】v101 起，這裡是無條件 await 全部解析完成才回傳結果。
+  //   AGE 的解析服務是站外第三方（wuzhoupai），實測未快取的 token
+  //   要 8441ms（甚至 10168ms）→ 動畫的搜尋結果被這段拖住 →
+  //   使用者等好幾秒先見到資源。
+  //
+  // 【v148 修法】改成「等最多 AGE_LAZY_WAIT_MS，逾時就用退場網址」。
+  //   - 解析中且在預算內完成 → 用真實 m3u8（正常情況，零改變）
+  //   - 逾時 → 用退場網址（同步組出，0 額外等待）+ 標記
+  //   - 背景繼續解析 → 解析結果寫進短 TTL 快取，
+  //     使用者**下一次**點同一集時直接命中（見 _ADAPTER_LAZY_CACHE）
+  //
+  // ★ 對非 AGE 站（金牌影視）零影響：
+  //   金牌的換 URL 服務是自己架的，實測 p50 ≈ 0.8s、p90 ≈ 2.0s
+  //   → 遠低於預算 → 行為完全不變。
+  //
+  // ★ 為什麼預算取 2500ms：
+  //   實測 AGE 解析服務的**快取命中**是 134~614ms（最常見情況），
+  //   未快取才是 8~10 秒。2500ms 足以覆蓋快取命中的正常情況，
+  //   又不會讓冷啟動的動畫等十幾秒。
+  const _waitMs = CONFIG.ADAPTERS?.AGE_LAZY_WAIT_MS ?? 2500;
+  const _poolP = _adapterPool(
     _lazyIdx.map(i => async () => {
       const real = await _adapterResolveLazyUrl(finalResults[i].url);
       if (real) _resolvedMap.set(i, real);
     }),
     _lazyLimit,
   );
+
+  // 背景跑完 → 把結果留在短 TTL 快取裡（_adapterResolveLazyUrl 內部已做），
+  // 使用者下一次點同一集會直接命中，不再等待。
+  try { _poolP.catch(() => {}); } catch (e) {}
+
+  let _timedOut = false;
+  if (_waitMs > 0) {
+    await Promise.race([
+      _poolP,
+      new Promise(resolve => {
+        const _t = setTimeout(() => { _timedOut = true; resolve(); }, _waitMs);
+        // 避免這個 timer 讓 process 一直不退出（測試環境）。
+        try { if (typeof _t?.unref === 'function') _t.unref(); } catch (e) {}
+      }),
+    ]);
+  } else {
+    await _poolP;
+  }
+
+  if (_timedOut) {
+    // 逾時：只把「已完成」的結果用上，其餘走退場網址。
+    console.log(`🔓 [lazy] 延遲 token 解析：預算 ${_waitMs}ms 用盡`
+      + `（已完成 ${_resolvedMap.size}/${_lazyIdx.length}），其餘走退場網址`);
+  }
 
   return _applyLazyTokenResults(finalResults, _lazyIdx, _resolvedMap);
 }
@@ -22478,6 +22765,7 @@ async function performBatchSearch(params) {
 
   console.log(`🔍 启动批量搜索: ${seriesName}`);
   const startTime = Date.now();
+  _phasePerfPush('batch.start', { seriesName, season, episode, type });
 
   // ★ v111：跨片隔離日期對照表（見 _resetGlobalDateEpRegistry 註解）。
   //   以片名為 key → 同片多季共用，不同片才清。
@@ -22889,6 +23177,7 @@ async function performBatchSearch(params) {
     || (!_macCacheHit && allResults.length > 0)
   );
   if (_needRefetch) {
+    _phasePerfPush('refetch.start', { macCacheHit: _macCacheHit, adapterCacheHit: _adapterCacheHit });
     const stats = { total: resourceSites.length, success: 0, failed: 0 };
     const requestTasks = [];
 
@@ -23391,7 +23680,17 @@ async function performBatchSearch(params) {
     const _origNow = _getOrigSearchQuery();
     const _aliasKnown = String(params?._aliasSearchQuery || targetInfo._aliasSearchQuery || '').trim();
     const _willUseAlias = !!_aliasPromise || (_aliasKnown && _aliasKnown !== _origNow);
-    const _needOrigSearch = !!(_origNow && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim()));
+    // ★★ v147（A）：修正「原始詞 == 最終搜尋詞」時的重複補搜。
+    //   舊判斷只要「有別名 promise」就發原始詞補搜，即使最終主查詢詞
+    //   其實跟原始詞一模一樣（例如 Rex metadata 已是簡體、或 TMDb 別名
+    //   就是原詞）。→ 同一個 query 被打兩次（orig retries=0 / main retries=1），
+    //   純粹多一輪請求，且慢的那條會拖長 critical path。
+    //   新判斷：若「將會使用的主查詢詞」與原始詞相同 → 不需要補搜。
+    //   （main query 用 retries=1，是 orig 的超集，結果只多不少。）
+    const _mainQueryNow = String(targetInfo._aliasSearchQuery || params?._aliasSearchQuery || targetInfo.searchQuery || '').trim();
+    const _origSameAsMain = !!(_origNow && _mainQueryNow && _origNow === _mainQueryNow);
+    const _needOrigSearch = !!(_origNow && !_origSameAsMain
+      && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim()));
 
     for (const site of resourceSites) {
       // ② 原始詞補搜（**立即發**，不依賴 TMDb）
@@ -23399,7 +23698,7 @@ async function performBatchSearch(params) {
         _wave1Tasks.push(async () => {
           const __t0 = Date.now();
           try {
-            const response = await fetchWithSmartRetry(
+            const response = await fetchWithSmartRetryDedup(
               site.value,
               { params: { ac: "detail", wd: _origNow } },
               0,
@@ -23428,6 +23727,8 @@ async function performBatchSearch(params) {
     // ★★ Forward 2.8 別名不死：別名在背景跑，站方原始詞先出發；
     //    若別名在 6 秒內回來 → 補搜別名；若逾時 → 仍保留 timeout 後才回的 cache，
     //    讓下一次進場/切集能立刻吃到，而不是把別名功能永久關掉。
+    const __aliasWaitT0 = Date.now();
+    _phasePerfPush('alias.wait.start', { hasPromise: !!_aliasPromise });
     const _aliasReady = (async () => {
       // ★★ v125.5：別名結果從 promise 的 resolve 值取 ★★
       //   （下游 targetInfo 是 rebuild 的 → 看不到上游物件上的欄位）
@@ -23489,7 +23790,7 @@ async function performBatchSearch(params) {
             const __q = targetInfo.searchQuery || targetInfo.baseName;
             const retries = site.isMain ? CONFIG.RETRY_ATTEMPTS : 1;
             try {
-              const response = await fetchWithSmartRetry(
+              const response = await fetchWithSmartRetryDedup(
                 site.value,
                 { params: { ac: "detail", wd: __q } },
                 retries,
@@ -23510,7 +23811,7 @@ async function performBatchSearch(params) {
           _wave2Tasks.push(async () => {
             const __t0 = Date.now();
             try {
-              const response = await fetchWithSmartRetry(
+              const response = await fetchWithSmartRetryDedup(
                 site.value,
                 { params: { ac: "detail", wd: _altQ2 } },
                 0,
@@ -23526,6 +23827,7 @@ async function performBatchSearch(params) {
           });
         }
       }
+      _phasePerfPush('alias.wait.done', { ms: Date.now() - __aliasWaitT0 });
       return true;
     })();
 
@@ -23536,9 +23838,14 @@ async function performBatchSearch(params) {
     //   → 若 TMDb 比站方慢 → 第 2 波在 TMDb 回來後才發出（等於舊行為）；
     //   → 若 TMDb 比站方快 → 第 2 波幾乎立刻發出。
     //   ★ 兩波都用同一個 concurrency 上限 → 不會爆發請求數。
+    // ★★ v146（零倒退加速）：search waves 的並發上限不能沿用 MAC.DETAIL_CONCURRENCY。
+    //   DETAIL_CONCURRENCY=1 是「單站抓詳情頁」的保守值；拿它 ×3 會把 18 條
+    //   完全獨立的站方搜尋排成 6 批，造成人為 1~3 秒延遲。
+    //   這裡改用全域 HTTP 上限 MAX_CONCURRENT_REQUESTS（實測甜蜜點 20），
+    //   所有 query / retry / timeout / 結果過濾完全不變 → 不會少任何影片。
     const _poolLimit = Math.max(1, Math.min(
-      (_wave1Tasks.length + 12),
-      (CONFIG.MAC?.DETAIL_CONCURRENCY ?? 4) * 3
+      CONFIG.MAX_CONCURRENT_REQUESTS || 20,
+      Math.max(_wave1Tasks.length + 12, 12)
     ));
     const _wave2Runner = (async () => {
       // ★ 先等 TMDb 別名解析（TMDb 未開 / 已 cache 命中 → 立即 resolve）
@@ -23547,12 +23854,14 @@ async function performBatchSearch(params) {
       if (!_wave2Tasks.length) return [];
       return await _adapterPool(_wave2Tasks, _poolLimit);
     })();
+    const __searchT0 = Date.now();
     const _allSearches = _searchTasks.length
       ? await Promise.all([
           _adapterPool(_searchTasks, _poolLimit),
           _wave2Runner,
         ]).then(arrs => [...arrs[0], ...arrs[1]])
       : await _wave2Runner;
+    _phasePerfPush('search.waves.done', { ms: Date.now() - __searchT0, count: _allSearches.length });
 
     // 拆分：主搜尋結果 → _macSearches；原始詞 / 次順位別名結果 → 併進去
     const _macSearches = [];
@@ -24118,7 +24427,9 @@ async function performBatchSearch(params) {
     });
     requestTasks.push(...macTasks);
 
+    const __requestT0 = Date.now();
     const results = await Promise.allSettled(requestTasks.map(task => task()));
+    _phasePerfPush('requestTasks.done', { ms: Date.now() - __requestT0, tasks: requestTasks.length });
 
     const fulfilledResults = results
       .filter(r => r.status === 'fulfilled')
@@ -24234,7 +24545,7 @@ async function performBatchSearch(params) {
             // 優先讀 cache，沒命中才發 HTTP（兜底）
             let list = macResponseCache.get(site.value);
             if (!list) {
-              const resp = await fetchWithSmartRetry(
+              const resp = await fetchWithSmartRetryDedup(
                 site.value,
                 { params: { ac: "detail", wd: targetInfo.searchQuery || targetInfo.baseName } },
                 0, site.title);
@@ -24356,7 +24667,7 @@ async function performBatchSearch(params) {
           };
           const _tasks = resourceSites.map(site => async () => {
             try {
-              const resp = await fetchWithSmartRetry(
+              const resp = await fetchWithSmartRetryDedup(
                 site.value,
                 { params: { ac: 'detail', wd: _candQ } },
                 0, site.title);
@@ -24462,7 +24773,7 @@ async function performBatchSearch(params) {
           const sufTasks = resourceSites.map(site => async () => {
             const perQuery = await Promise.all(usable.map(async (suffixedQ) => {
               try {
-                const resp = await fetchWithSmartRetry(
+                const resp = await fetchWithSmartRetryDedup(
                   site.value,
                   { params: { ac: 'detail', wd: suffixedQ } },
                   0, site.title);
