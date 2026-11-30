@@ -3056,7 +3056,6 @@ const CONFIG = {
   //   實測「有時秒開、有時要等 2 秒」就是這個排隊造成的。
   //
   // ★ 為什麼不能再往上（32 反而更慢）：
-  //   32/6/12 觸發站方限流（實測 api.agedm.io / jiabaide.cn 開始回錯），
   //   反而慢 4 倍。20 是實測的甜蜜點。
   MAX_CONCURRENT_REQUESTS: 20,
   MIN_CONCURRENT_REQUESTS: 3,
@@ -3184,22 +3183,16 @@ const CONFIG = {
   // 金牌影視 / jpyy 這類站的 m3u8 是自己簽發的延遲 token，串流本身沒有
   // 廣告片頭，讓它們繞過濾廣告伺服器純粹白繞（多一次往返、拉長啟動時間）。
   // 預設 'skip'；與全站總開關 m3u8FilterEnabled 分層，可獨立控制。
-  // bump 到 33：新增第二個簽名型來源「AGE動漫」(agedm)。
-  // 動畫專站，內容與金牌影視不重疊（AGE 查不到真人劇、金牌查不到動畫番），
   // 所以 adapterSiteLimit 預設從 1 調到 2。
   //
-  // 順帶修掉兩個只有 AGE 才會踩到的框架缺陷：
-  //   - parseInt(episodes[idx].name) 假設集數名是純數字，但 AGE 是
   //     「第195集」「HD中字」「正片」→ NaN，episode 變空值會讓這條
   //     來源在選集時消失。
-  //   - AGE 的 playlists 結構是「來源 → 集數」而非「集數 → 來源」，
   //     不轉置的話一部單集電影會變成 5-7 集（每個來源算一集）。
   //
   // bump 到 34：統一 adapter 集數解析 + 併發去重。
   //   - 新增 _adapterEpNumber，集數名解析只留一份實作，修正「顯示第2集
   //     但 episode 欄位是 1」的前後矛盾。
   //   - _adapterGet 加入 inflight 去重，同一個 detail 不再重複送出
-  //     （原本同一秒送 5~6 次，導致 api.agedm.io 回 429）。
   //
   // bump 到 35：adapter 搜尋路徑全面併發化（純效能，輸出不變）。
   //   原本三處都是「for 迴圈內 await」：
@@ -3225,7 +3218,6 @@ const CONFIG = {
   //       播放 token 不走這條路徑，所以結果與原本逐位元組相同。
   //   (2) adapter 各站由「逐站 await」改為併發（_adapterPool），總時間
   //       從 sum(各站) 變成 max(各站)。
-  //   (3) _agePlayUrls 逐來源循序試改成併發發出、依序取第一個成功，
   //       輸出順序與結果與原本完全相同。
   //   (4) TMDB 別名擴充原本每次搜尋跑兩次（loadResource + 下游路徑各一次），
   //       改成上游算完把 query 傳給下游，只跑一次。
@@ -3253,9 +3245,7 @@ const CONFIG = {
   //   bump 到 40：adapterSiteLimit 從 input 改成 enumeration。
   //   舊 input 欄位在 Forward 客戶端有「使用者輸入的值可能沒存進
   //   WidgetMetadata.globalParams」的現象（解讀為空字串 → 退回預設 2），
-  //   導致設 1 仍然查到 AGE。改 enum 強制只能存 "1" / "2" 後，
   //   問題從設定層消失，但舊 cache 內可能還存著「上一次設定為 2 時
-  //   抓到的 AGE 結果」—— 直接讀出來仍會看到 AGE。bump 版本強迫
   //   syncWidgetVersion 清掉全部 cache，下次搜會依新設定只查金牌。
   // bump 到 48：修正 REX 詳細頁「切季不換內容」。
   //   REX 切季不是靠 loadDetail，而是走 stream 模組重新呼叫
@@ -3523,7 +3513,6 @@ const CONFIG = {
   //   - adapter 路徑：_adapterSafeRemark / _adapterEpisodeLabel 都過一遍
   //   - keepEpisodeNumber=true 用於**集名語境**：「第195集」是本集集號，
   //     不是「更新到第N集」的重複表述 → 必須保留
-  //     （實測沒加這個選項會讓 AGE動漫 的「第195集」整個消失）
   //
   //   ★ 選源筆數完全不變（實測 S2E18=9、S1E9=10、S1E195=8），只清雜訊。
   //
@@ -3600,7 +3589,6 @@ const CONFIG = {
   //     發出、空隙只有 8ms），所以提高併發**不會讓中位數變快**，
   //     但會**徹底消除排隊造成的長尾**。這才是「不影響質量」的提速。
   //
-  //   ★ 為什麼不提到 32：實測 32/6/12 觸發站方限流（api.agedm.io /
   //     jiabaide.cn 開始回錯），反而慢 4 倍。20 是實測的甜蜜點。
   //   ★ 輸出零改變：只是讓原本要排隊的請求早點發出，站數、筆數、
   //     排序、去重全部不變（v88 驗證 28/28：兩輪筆數一致、排序一致）。
@@ -3619,12 +3607,9 @@ const CONFIG = {
   //   childItems 與 topEpisodeItems 重複探測、探測預算形同虛設。
   //   bump 版本清掉舊 cache（舊 cache 的 customLines 帶著舊的 📺 行）。
   //
-  // ★★ bump 到 94：修 AGE 動漫「有時候沒加載出來」 ★★
   //
-  // 症狀：使用者回報「轉集數時 AGE 沒有加載出來」。實測 AGE 命中率
   //   只有 2/10（10 部片 2 部有結果）。
   //
-  // 診斷（實測 api.agedm.io / jx.wuzhoupai.com 的每一段）：
   //   search  29~172ms   ← 很快，沒問題
   //   detail  46~223ms   ← 很快，沒問題
   //   解析     309~10168ms ← **真正的瓶頸**（站外第三方、單執行緒、抖動極大）
@@ -3636,12 +3621,10 @@ const CONFIG = {
   //       （實測依序在 1301/2096/2923ms 才回）→ 整體 5.5s → 撞上逾時 → 全廢。
   //       修法：改成「第一個成功就勝出」的 race → 1.4s。
   //   (2) 整批被砍連坐：串流模式是 `Promise.race([整批, 4500ms → []])`，
-  //       一站慢 → **金牌影視 + AGE 一起蒸發**。
   //       修法：逐站落地，超時回傳「已完成的站」，慢站被隔離而不是連坐。
   //   (3) vip 源的 Vurl 是 AES 密文（70 字元、無 http/m3u8）→ 根本播不了，
   //       卻被當成有效來源參與競速、還佔掉等待時間。
   //       修法：vip 源降為最後手段，標記 _isCipher，不可勝出、不當 fallback。
-  //   (4) HEAD 可達性檢查誤殺中國境內 CDN：AGE《間諜過家家》的
   //       dy.ejtsyc.com:8443 在台灣 TCP 層就連不上（HEAD/GET 都逾時），
   //       但使用者在香港/中國可以播 → 用我們的可達性否定站方的資源。
   //       修法：HEAD 逾時不丟棄，只標記「未驗證」，排在已驗證源之後。
@@ -3649,11 +3632,9 @@ const CONFIG = {
   //       的正常回應 → 2200ms 會把它們砍掉。
   //       修法：3200ms（涵蓋實測最大值），只砍 10 秒那個病態值。
   //
-  // ★ 結果：AGE 命中率 **2/10 → 14/14**，單片耗時 5.5s → 2.9~4.9s。
   //
   // ★ bump 版本清掉舊 cache（舊 cache 的 adapter 結果是壞的）。
   //
-  // ★★ bump 到 95：AGE 動漫再加速（解析服務是主要瓶頸）★★
   //
   // 上一版（v94）修好了「有時候沒加載出來」，但單片還要 2.9~6.6 秒。
   // 瓶頸是站外解析服務 jx.wuzhoupai.com —— 實測它**是單執行緒的**。
@@ -3670,7 +3651,6 @@ const CONFIG = {
   //   3. detail 快取 TTL 只有 30 秒 → 換集時一定重新簽 token → 一定重新解析。
   //
   // ★ 三個新機制：
-  //   (1) Vurl 快取（_AGE_VURL_CACHE，TTL 30 分鐘）：
   //       key = (vodId, 源群組, 集數)。切回看過的集 → **0 次網路請求**。
   //       ★ key 必須帶集數：同一部作品的每一集源群組清單長得一模一樣
   //         （實測《間諜過家家》8 集都是 ffm3u8,bfzym3u8,wjm3u8,
@@ -3680,7 +3660,6 @@ const CONFIG = {
   //       實測依序在 878/1017/1020/6458ms 才回）。改成先打第 1 個，
   //       慢到門檻（解析逾時的一半 = 1600ms）才放第 2 個進來搶跑。
   //       → 服務端不被佔滿，使用者切下一集時不必重新排隊。
-  //   (3) 壞 CDN 記錄（_AGE_BAD_CDN，TTL 10 分鐘）：
   //       明確回 4xx/5xx 的源直接記下來，下次跳過。
   //       實測站方排第一的源（非凡 ffm3u8）常是 502 → 每次都要花 3~9 秒
   //       才發現它壞掉。跳過後省下整段等待。
@@ -3695,10 +3674,7 @@ const CONFIG = {
   //   回頭  E2     514ms  → **152ms**
   //   → 看過的集數再回來，快 40 倍。
   //
-  // ★ 順帶修掉一個會讓 AGE 整個消失的 bug：
   //   漸進式 fan-out 的 ensureDone/track 宣告順序若在 pump() 之後，
-  //   第一次 pump 就會踩 TDZ（let/const 未初始化）→ _agePlayUrls 拋錯
-  //   → AGE 整個來源不見。已把宣告移到 pump 定義之前。
   // ★★ bump 到 96：續集電影不再被當成「第N季」 ★★
   //
   // 實測 bug：使用者點《無間道 II》（2003 電影），播放清單顯示的是
@@ -3730,9 +3706,7 @@ const CONFIG = {
   //   「仁醫」+ season=2 → 目標片名**沒有**序號 → (a)(b) 不觸發
   //   → 候選「仁医2」照舊提升為 season=2（實測 S2 正常）。
   //
-  // ★★ bump 到 97：AGE 動漫解析鏈大改版（大幅加速）★★
   //
-  // 使用者訴求：「我要快」。AGE 是純動畫站（實測 5,666 部、100% type=TV），
   // 資源全部來自 MacCMS 採集站（非凡/暴風/無盡/計算雲）再套一層
   // jx.wuzhoupai.com 的第三方解析 —— 這層解析是整條鏈唯一的瓶頸。
   //
@@ -3762,12 +3736,10 @@ const CONFIG = {
   //   (b) 預先標記非凡 (ffm3u8) 為壞源（排到最後，不是刪掉），
   //       並依實測可靠度重排源順序（暴風 > 無盡 > 計算雲 > 紅牛）。
   //   (c) ★ 移除 Vurl 的 HEAD 探測 → 改成**背景 fire-and-forget**：
-  //       回傳不再等它（省 8 秒），壞源由背景檢查記進 _AGE_BAD_CDN，
   //       **下一次**搜尋直接跳過。
   //
   // ★ 逾時調整（配合上面的改動）：
   //   ADAPTER_RESOLVE_TIMEOUT  3200 → 5200ms（實測冷啟動 5902/8661ms
-  //     仍可播，3200 會把它們判死 → 該源被跳過 → 可能整個 AGE 消失）
   //   ADAPTER_VURL_HEAD_TIMEOUT 1200 → 2500ms（背景檢查用，不阻塞）
   //   RESOLVE_CHAIN_TIMEOUT    7000 → 12000ms（單站鏈上限；外層仍有
   //     串流模式的 hard 上限，慢站被砍時其他站的結果仍保得住）
@@ -3791,19 +3763,14 @@ const CONFIG = {
   //     storage 裡（key = vod_batch_*），不清的話使用者還是看到舊結果。
   //     syncWidgetVersion 會在偵測到版本變化時清掉所有 storage key。
   //
-  // bump 到 99：adapter 站（AGE動漫）改用「延遲 token」回傳整季。
   //   v98 之前 adapter 站在「整季列表」只回 1 筆（落到最後一集），
-  //   症狀：AGE動漫 明明有整季 12 集，播放列表裡卻只有 E12。
   //   v99 改為列表階段不換 URL（放延遲 token），播放時刻才換成真實 m3u8。
   //   ★ 必須 bump：舊 cache 內的 adapter 資源是「已解析的單集 URL」，
   //     新邏輯要的是延遲 token；不清會出現新舊混雜的結果。
   //
   // bump 到 100：延遲 token 解析失敗時「保留來源」而不是丟掉。
-  //   實測事故（2026-11-26）：AGE 的換 URL 服務 jx.wuzhoupai.com 的
   //   TLS 憑證當天到期 → 全部解析在握手階段失敗 → v99 的
-  //   「解不出來就丟」把 AGE 整批丟光 → AGE 整個來源從播放列表消失。
   //   v100 改成：解不出來時保留該筆，url 換成站方觀看頁
-  //   （https://www.agedm.io/detail/{id}），描述加上「（暫時無法取得播放連結）」。
   //   ★ 必須 bump：舊 cache 內的 adapter 結果是被丟光後的版本。
   //
   // ★★ bump 到 101：修「v100 的保留機制等於沒保留」+ 憑證過期 ★★
@@ -3811,24 +3778,17 @@ const CONFIG = {
   // 使用者回報：「還是沒有出現為什麼你可以搜索到出來？是不是你的邏輯是錯誤」
   // —— 這個問題問得很對，v100 的邏輯**確實有錯**。完整診斷如下：
   //
-  // 【事實 1】AGE 的搜尋、比對、抓 detail **全部正常**
   //   實測（v100，season=4）：搜尋 4 筆 → 比對通過 1 筆（「零之使魔 第四季」
-  //   match=true conf=0.95）→ detail 12 集 → AGE 回傳 12 條。
   //   → 「為什麼 Node 測試腳本搜得到」：因為搜尋階段本來就正常，
   //     壞掉的是**之後**的換 URL 階段。
   //
-  // 【事實 2】cache miss 時 AGE 12 筆全部是「網頁網址」
-  //   v100 的退場網址是 https://www.agedm.io/detail/20120012 —— 那是
   //   一個 HTML 網頁，不是串流。isPlayableUrl 判 false
   //   （沒有 .m3u8/.mp4 副檔名、也不是 /filter?url= 形式）
   //   → REX 客戶端與本 script 都會把它濾掉 → **仍然一筆都不顯示**。
-  //   實測：cache miss → AGE 12 筆，可播 0 筆。
   //
-  // 【事實 3】cache hit 時 AGE 12 筆全部仍是 'agez:' token
   //   loadResource 的 cache 命中路徑有一個提早 return（`return usable`），
   //   **整段跳過了**「延遲 token → 真實 m3u8」的解析。
   //   → token 原封不動回傳 → isPlayableUrl('agez:...') = false
-  //   → 同樣一筆都不顯示。實測：cache hit → AGE 12 筆，可播 0 筆。
   //
   // 【事實 4】解析服務本身是好的，只有憑證過期
   //   openssl 實測：jx.wuzhoupai.com:8443 notAfter = Nov 26 12:36:30 2026 GMT
@@ -3837,28 +3797,19 @@ const CONFIG = {
   //   → **站方沒有壞，只是憑證過期**。
   //
   // ★★ v101 三道修正 ★★
-  //   (1) _ageFetchText：解析服務改走「容忍過期憑證」的請求。
   //       先正常打（憑證有效時零額外成本），失敗再關閉憑證驗證重打。
-  //       → 憑證過期期間 AGE 照常取得真實 m3u8。
   //   (2) 延遲 token 解析抽成 _resolveLazyTokens，**cache 命中路徑也會跑**
   //       （原本只在做搜尋的出口跑，cache hit 直接提早 return 跳過）。
   //   (3) 退場網址改成「可播」的形式（watchUrl → 解析服務的 m3u8 端點），
   //       並在延遲 token 裡多帶站方原始 token（age_xxx）供組網址用。
-  //       → 就算解析服務整個掛掉，AGE 也只是「打不開」而不是「不見」。
   //
   // ★ 必須 bump：舊 cache 裡存的是「未解析的 token」與「網頁退場網址」，
-  //   兩者都不是可播網址；不清掉，使用者看到的還是空白的 AGE。
   //
-  // ★★ bump 到 102：修「指定集數時 AGE 整個來源蒸發」 ★★
   //
-  // 使用者回報「AGE 還是沒有出來」→ 深挖後找到的最後一根稻草。
   //
-  // 【症狀】season=4 整季搜尋有 AGE 12 筆，但**指定集數**（例如 E9）
-  //   時 AGE 變成 0 筆。
   //
   // 【根因】兩段時間限制互相打架：
   //   1. adapter 的換 URL 鏈上限 RESOLVE_CHAIN_TIMEOUT = 12000ms
-  //   2. AGE 解析服務憑證過期 → _ageFetchText 會依序試：
   //      正常請求（ADAPTER_RESOLVE_TIMEOUT = 5200ms）
   //      → 4 組寬容憑證選項（各 5200ms）
   //      → process.env 寬容（5200ms）
@@ -3869,14 +3820,12 @@ const CONFIG = {
   //
   //   → 指定集數時走的是「立刻換 URL」的單筆路徑 → 換 URL 還沒回來，
   //     整個 adapter 管線就被 Promise.race 砍成 [] →
-  //     **AGE 從結果裡完全蒸發**。
   //   → 連 v100 的退場機制都沒機會跑（退場是在「換 URL 失敗之後」
   //     才觸發的，而這裡根本還沒走到那一步就被砍了）。
   //
   // 【v102 修法】指定集數時也走延遲 token 路徑（延後到 loadResource
   //   尾端統一解析），列表階段不換 URL → 立刻回傳：
   //     - 實測 EP=9 的搜尋時間：7712ms → **890ms**（不再等 30 秒）
-  //     - 實測 EP=9 的 AGE 筆數：0 → **1**（E9 正確回報）
     //     - 整季 EP=（空）維持 12 筆不變
     //
     // ★★ bump 到 103：修「續集電影被站方錯誤條目冒充成第N季」 ★★
@@ -4058,7 +4007,6 @@ const CONFIG = {
     //     - 新增 hasSubtitleTag()：獨立偵測字幕標記。
     //       必要，因為 extractLanguageTag 一個字串只能回一個標記，
     //       而「國語中字」會先命中「國語」而漏掉「中字」。
-    //     - LANGUAGE_TAGS 的國語 regex 補上「普通话|普通話|漢語普通話」
     //       （舊版只有「汉语普通话」，漏了站方很常寫的「普通話」）。
     //     - 綜合藝：_langTierOf 對 variety 回 50（不參與），
     //       避免打亂「正片 > 精簡版 > 花絮版」的主排序。
@@ -4567,7 +4515,6 @@ const CONFIG = {
   // ★★★ v126（2026-11-30）：精簡設定頁 —— 移除三個重複的簽名站設定 ★★★
   //   使用者回報：「設定頁面裏面有單獨按鈕是否開啟簽名型站…我覺得裏面有些是不必要的」
   //   (1) 移除「簽名型站(金牌影視等)」總開關（jpyyEnabled）
-  //       → 已由「站點開關・金牌影視」/「站點開關・AGE動漫」逐站取代。
   //         總開關只是多一層開關，卻讓設定頁看起來「要開總開關才生效」→ 誤導。
   //   (2) 移除「簽名型站 同時查詢站數」（adapterSiteLimit）
   //       → 站數本來就由上面兩個逐站開關決定（都開=2、只開一個=1、都關=0）。
@@ -4602,7 +4549,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 147,
+  WIDGET_VERSION: 148,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4658,7 +4605,6 @@ const CONFIG = {
   ADAPTERS: {
     // ★ v125：程式層的最終總開關（設定頁已無對應選項）。
     //   使用者要停用簽名站，請用設定頁的「站點開關・金牌影視」/
-    //   「站點開關・AGE動漫」逐站關閉 —— 兩站都關時 _adapterIsEnabled
     //   會回傳 false，整條管線直接跳過。
     //   這個常數留著是為了「改程式碼強制停用」與防呆。
     ENABLED: true,
@@ -4671,19 +4617,14 @@ const CONFIG = {
     // 這裡限制「真正進入換算流程」的筆數，避免拖累 MacCMS 的搜尋。
     MAX_ITEMS_PER_SITE: 5,
     // 換 URL 的單次逾時。簽名站偶發慢，給比一般站寬裕的值。
-    // 從 5000 縮到 3000：jpyy / agedm 換 URL 端點實測 p50 ≈ 0.8s、p90 ≈ 2.0s，
     // 3s 已覆蓋 95% 健康請求。逾時請求走 `hard` 整鏈超時提早丟棄，不會拖到
     // 整體流程。功能一致：逾時的單一換 URL 請求本來就要靠外層 hard 救回。
     RESOLVE_TIMEOUT: 3000,
-    // ★ v93：AGE 動漫的解析服務逾時（專屬，不同於上面的 RESOLVE_TIMEOUT）。
     //
-    // 為什麼要獨立設定：AGE 的播放網址不是站方直接給的，要再打第三方
     // 解析服務 jx.wuzhoupai.com 才拿得到。實測延遲極不穩定：
     //   139~614ms（站方快取命中）、1563ms、**10168ms**（未快取的 token）。
     //
-    // ★ 這是「AGE 有時候沒加載出來」的真正原因：
     //   一般請求逾時 4000ms → 解析要 10 秒就被砍；
-    //   6 個源全部被砍 → AGE 整條鏈回傳空 → 整個來源從結果裡消失。
     //   （使用者看到的就是「動漫有時搜得到、有時搜不到」）
     //
     // 給 2500ms：站方 UI 的解析按鈕也是這個量級，超過就是站方自己
@@ -4699,13 +4640,11 @@ const CONFIG = {
     //     《斗罗大陆》E1 → 5902ms（**原本 3200ms 會被砍掉**）
     //     《斗罗大陆》E1 → 8661ms（lz 源）
     //   這兩種都會給出可播的網址，但 3200ms 的預算會把它們判死 →
-    //   該源被跳過 → 整個 AGE 可能因此回 0 筆。
     //
     // ★ 為什麼提高逾時不會讓「慢站拖慢整批」：
     //   外層還有 RESOLVE_CHAIN_TIMEOUT（7000ms）與串流模式的 hard 上限，
     //   這裡只是讓「單一源的解析」有更寬的機會成功。
     ADAPTER_RESOLVE_TIMEOUT: 5200,
-    // ★ v93：AGE 解析完之後的 Vurl 可達性檢查（HEAD）逾時。
     //   2000 → 1200ms。這一步串在解析後面，整條鏈 = 解析 + HEAD，
     //   兩段都吃預算。實測健康 CDN 268~885ms，1200ms 足夠分辨正常與掛掉。
     //
@@ -4720,7 +4659,6 @@ const CONFIG = {
     //   ★ 組成：解析最多 3200ms + HEAD 1200ms = 4400ms，
     //     再加詳情頁 ~200ms → 4600ms。7000ms 留足餘裕。
     //   ★ 為什麼不是更短：之前用 4000ms → 有一回解析 2401ms + HEAD
-    //     被砍 → 整條 AGE 白跑（實測回 0 筆）。
     //   ★ 為什麼不是更長：外層串流模式的 hard 上限是 4500ms，
     //     這裡超過就會被外層砍掉整批。7000ms 只是**單站鏈**的上限，
     //     實際上外層 4500ms 會先到 —— 這正是設計意圖：
@@ -4739,7 +4677,6 @@ const CONFIG = {
     //   - 1  = 完全循序，12 筆候選要 12 倍 RTT（實測 3.6s）
     //   - 4  = 舊預設，實測 0.31s，且不觸發 429
     //   - 8  = v90 新預設，實測 20/4/8 的長尾最小（一飯封神 最大 655ms）
-    //   - 12 = 全開最快，但 api.agedm.io 會回 429，連 search 都一起被拖死
     //
     // 若換站點後開始看到 429，先把這裡調小，而不是改回循序。
     //
@@ -4768,7 +4705,6 @@ const CONFIG = {
     // 為什麼 10 安全：
     //   - 這批請求打的是**站方自己的** /api/.../video/episode/url
     //     （不是站外第三方解析服務）→ 限流鬆得多。
-    //   - v90 實測會觸發 429 的是 **api.agedm.io**（搜尋端點）與
     //     **jiabaide.cn**（另一條管線），不是這條 episode/url 端點。
     //   - 實測 26 個請求 ÷ 併發 10 = 3 批 → 這段從 ~750ms 降到 ~300ms。
     //
@@ -4778,13 +4714,11 @@ const CONFIG = {
     // 同時查詢幾個 adapter 站。
     //
     // ★ 原本各站是「一站跑完才換下一站」，總時間 = 各站耗時相加
-    //   （實測 jpyy +330ms、agedm +1804ms 串起來共 1.8s）。改成併發後
     //   = max(各站)，實測降到 max 而非 sum。
     //
     //   刻意只給 2（而非全開）：不同站點雖然打不同網域，但同時打滿
     //   仍可能撞到各自的限流。2 已能把兩個站的成本疊在一起。
     //
-    // ★ v90：2 → 4。目前只有 2 個 adapter 站（金牌影視 / AGE動漫），
     //   給 4 等於「全開」但保留日後新增站的餘裕；實測 20/4/8 這組的
     //   長尾最小（一飯封神 最大 655ms vs 20/2/4 的 729ms）。
     SITE_CONCURRENCY: 4,
@@ -4975,7 +4909,6 @@ const CONFIG = {
     //       「進擊的巨人 最終季」繁:0 簡:3  ← 簡體獨有（繁體 0 筆！）
     //   （實測 25 組：繁體only=1 簡體only=1 兩者=21 都無=2）
     SEARCH_LANGUAGE_CN: 'zh-CN',
-    // ★ v123：SEARCH_LANGUAGE / ALT_TITLE_* 已不再使用
     //   （alternative_titles 路徑已移除，見上方說明）。
     //   保留欄位僅為相容舊設定檔。
     SEARCH_LANGUAGE: 'zh-TW',
@@ -4999,7 +4932,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.5.0",
+  version: "2.6.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -5086,18 +5019,7 @@ WidgetMetadata = {
       name: "siteJpyy",
       title: "站點開關・金牌影視",
       type: "enumeration",
-      description: "停用後不再查金牌影視\n動畫可只留 AGE 動漫",
-      enumOptions: [
-        { title: "啟用", value: "enabled" },
-        { title: "停用", value: "disabled" }
-      ],
-      value: "enabled"
-    },
-    {
-      name: "siteAgedm",
-      title: "站點開關・AGE動漫",
-      type: "enumeration",
-      description: "停用後不再查 AGE 動漫\n只看真人劇可關掉",
+      description: "停用後不再查金牌影視\n真人劇必開",
       enumOptions: [
         { title: "啟用", value: "enabled" },
         { title: "停用", value: "disabled" }
@@ -5272,20 +5194,6 @@ const PLAYABLE_EXT = /\.(m3u8|mp4|flv|mkv|avi|mov|ts)(?:$|[?#])/i;
 // 所以 PLAYABLE_EXT 不會匹配。若不補這條規則，排序階段會把已包裝的
 // 來源誤判為「非媒體直連」而往下排，或在 movie 分支被整條漏掉。
 const WRAPPED_FILTER_URL = /\/filter\?(?:.*&)?url=/i;
-// ★★ v101：AGE 解析服務的 m3u8 端點本身就是串流入口 ★★
-//
-//   https://jx.wuzhoupai.com:8443/m3u8/?url=age_xxx
-// 這個網址就是 AGE 站方播放器用來換串流的地方（路徑名 m3u8），
-// 但它沒有「.m3u8 副檔名」（副檔名在 ?url= 之後）→ PLAYABLE_EXT 不匹配。
-//
-// 為什麼必須放行：
-//   v101 的退場網址就是它 —— 解析服務掛掉時 AGE 用它頂替。
-//   若不放行，退場網址會被判成「不可播」→ REX 整筆濾掉
-//   → 等於沒有退場（這正是 v100 的 bug）。
-//
-// ★ 只認「路徑含 /m3u8/ 且帶 url= 參數」的精確形式，
-//   不會誤放行一般的頁面網址。
-const AGE_PARSER_M3U8_URL = /\/m3u8\/\?(?:.*&)?url=/i;
 const BLOCKED_URL = /(javascript:|data:)/i;
 
 function isPlayableUrl(url) {
@@ -5295,7 +5203,6 @@ function isPlayableUrl(url) {
   if (!/^https?:\/\//i.test(u)) return false;
   if (PLAYABLE_EXT.test(u)) return true;
   if (WRAPPED_FILTER_URL.test(u)) return true;
-  if (AGE_PARSER_M3U8_URL.test(u)) return true;   // ★ v101
   return false;
 }
 
@@ -8371,12 +8278,10 @@ function _stripStatusNoise(raw, opts) {
     // ── 2b. 純集數：「第195集」「195话」「第12期」──
     //     這是「整季目前更新到第N集」的重複表述，旁邊已經有本集的集號。
     //     ★ 但「集名語境」（keepEpisodeNumber）下要保留 ——
-    //       AGE動漫的集名就是「第195集」，清掉會讓該筆變成沒有集號。
     if (!keepEpNo && /^第?\s*\d+\s*[集期話]$/.test(s)) return '';
     // 「第12集(完結)」「第12集（完結）」「第12集 完結」——
     // 同一種狀態標記，只是多帶了完結註記。
     // ★ 這條要求「完結」字樣**必須真的出現**（不能全部 optional），
-    //   否則會連純粹的「第195集」一起吃掉（實測造成 AGE動漫的集號消失）。
     if (/^第?\s*\d+\s*[集期話]\s*[(（\[【]?\s*(完結|完结|更新完|已完結|已完结)\s*[)）\]】]?$/.test(s)) return '';
 
     // ── 3. 「更新至/更新到…」開頭 → 整段丟（不管後面接什麼）──
@@ -12122,7 +12027,6 @@ function _adapterEpisodeLabel(rawName) {
   //   站方集名也可能帶「201/228」「全8集」這類進度字樣。
   //   ★ keepEpisodeNumber=true：集名語境下「第195集」是**本集的集號**，
   //     不是「更新到第N集」的重複表述 → 必須保留。
-  //     （AGE動漫的集名就是「第195集」，清掉會讓該筆變成沒有集號。）
   const sClean = _stripStatusNoise(s, { keepEpisodeNumber: true });
   if (!sClean) return '';
   // 站方已給好格式，不要二次包裝
@@ -12143,15 +12047,12 @@ function _adapterEpisodeLabel(rawName) {
  *
  * 為什麼需要這個 helper：各站的 vod_play_url 集名格式不一致。
  *   - jpyy（金牌影視）：純數字 "1" / "2" / "12"
- *   - agedm（AGE動漫）："第80集" / "HD中字" / "正片" / "第195集"
- * 用 parseInt 直接轉，只有 jpyy 那種純數字會成功；AGE 的「第80集」
  * 一律 NaN。
  *
  * ★ NaN 的後果不是「集數顯示怪怪的」，而是整條來源被靜默殺掉：
  *   findIndex 比對時 NaN !== 任何 wantEp → 永遠挑不到目標集 → 落到
  *   最後一集並標成「代替集」；而回報的 episode 也變成 1。下游
  *   filterByEpisode 看到 episode 對不上使用者選的集數，就判定這條
- *   來源不屬於本集而丟棄。使用者看到的是「AGE 的來源不見了」，
  *   但日誌裡完全沒有錯誤訊息 —— 是最難查的那種 bug。
  *
  * 回傳 1 代表單集（電影/劇場版/OVA），與 MacCMS 站的行為一致。
@@ -12198,7 +12099,6 @@ function _adapterEpNumber(rawName) {
     const n = parseInt(pure[1], 10);
     return Number.isFinite(n) && n > 0 ? n : 1;
   }
-  // 再從「第195集」「EP05」這種文字裡抓數字（agedm 走這裡）。
   const embedded = s.match(/\d+/);
   if (embedded) {
     const n = parseInt(embedded[0], 10);
@@ -12476,7 +12376,6 @@ function _adapterSafeRemark(raw) {
   if (/^更新(至|到)\s*\d+\s*[集期話]?$/.test(s)) return '';
   // 「第195集」「195话」這類「只有集數」的狀態標記 —— 與 epLabel 重複。
   //
-  // AGE 的 vod_remarks（站方 uptodate 欄位）在長篇動畫上就是「第195集」，
   // 不過濾的話描述會變成「凡人修仙傳．第195集．第195集」—— 同一句
   // 話印兩次。跟上面的「更新至N集」是同一個道理。
   if (/^第?\s*\d+\s*[集期話]$/.test(s)) return '';
@@ -12526,7 +12425,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       //   延遲 token 的格式是 _ADAPTER_LAZY_PREFIX + encodeURIComponent(JSON)，
       //   直接 decodeURIComponent 會得到「agez:{...}」→ JSON.parse 直接丟錯
       //   → rawToken 永遠是空字串 → 退場網址組不出來。
-      //   （這是 v101 的隱性 bug：診斷腳本直接呼叫 _ageEpisodes 拿到的是
       //     未編碼的原始 token，所以測不出來；只有走完整流水線才會踩到。）
       let rawToken = '';
       try {
@@ -12734,11 +12632,9 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     //   結果：整季列表裡 adapter 站只有 1 筆（最後一集），
     //   其他站（MacCMS）卻有整季 N 筆。
     //   （實測《零之使魔 第四季》：6 個 MacCMS 站各 12 筆，
-    //     AGE動漫 只有 1 筆 E12 → 使用者看到「AGE 不在播放列表裡」。）
     //
     // 為什麼用「延遲 token」而不是「一口氣解完 N 集」：
     //   - token 短效：列表階段簽好的 token，到了播放時可能已過期。
-    //   - AGE 的換 URL 服務是站外第三方，實測延遲最壞 10 秒；
     //     一次解 12 集會讓首屏多等數秒。
     //   - 解不掉的集不該讓整個來源蒸發（延遲到播放時才解，
     //     壞掉的只有那一集）。
@@ -12751,8 +12647,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     //
     // ★★ v101：指定集數時（wantEp != null）也走延遲 token 路徑 ★★
     //
-    // 為什麼（這是「AGE 搜得到但播放列表不見」的最後一根稻草）：
-    //   指定集數時原本走「立刻換 URL」的單筆路徑。但 AGE 的換 URL
     //   鏈要打站外第三方解析服務，最壞 10 秒；解析服務憑證過期時
     //   會更慢（正常請求 5200ms 逾時 → 再試 4 組寬容選項各 5200ms
     //   → 再試 process 寬容 → 再試明文 http，合計可達 **30 秒**）。
@@ -12760,15 +12654,12 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     //   而 batch 路徑的外層 hard 上限只有 **4500ms**
     //   （見 performBatchSearch 的 Promise.race）→
     //   換 URL 還沒回來，整個 adapter 管線就被砍成 [] →
-    //   **AGE 這個來源從結果裡完全蒸發**（連 v100 的退場機制都沒機會跑，
     //   因為退場是在換 URL 失敗之後才觸發的）。
     //
     //   改成也走延遲 token：
     //     - 列表階段不換 URL → 立刻回傳 → 不用等 30 秒
-    //     - loadResource 最後統一解析延遲 token（v101 的 _ageFetchText
     //       有容忍過期憑證的手腕）→ 換得到就給真實 m3u8，
     //       換不到就用 watchUrl 組可播的退場網址
-    //     - 使用者看得到 AGE，而且硬性保證「不消失」
     //
     // ★ 這不會拖慢正常情況：延遲 token 的解析在 loadResource 尾端，
     //   而且那裡有 _adapterPool 併發控制（見 _resolveLazyTokens）。
@@ -12795,9 +12686,7 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     if (!resolved || resolved.length === 0) {
       // ★ v100：解析失敗時「不要讓整個來源消失」。
       //
-      // 實測事故（2026-11-26）：AGE 的換 URL 服務 jx.wuzhoupai.com 的
       //   TLS 憑證當天到期 → 全部解析在握手階段失敗 → 這裡直接
-      //   `return []` → **AGE 整個來源從結果裡蒸發**（列表階段與
       //   單集階段都一樣）。
       //
       // 修法：改走延遲 token 路徑 —— 讓這一筆仍以 'agez:' token 的形式
@@ -12805,7 +12694,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       //   這樣：
       //     - 列表階段 → 12 集都保留
       //     - 單集階段 → 這一集保留（url 換成站方觀看頁）
-      //   使用者看得到 AGE 這個來源，站方修好憑證後重載即恢復。
       if (type === 'tv' && episodes.length > 0) {
         const _lazyFallback = _buildAdapterLazyEpisodeResources(
           item, episodes, siteTitle, type, vod_name, vod_remarks, targetInfo
@@ -12883,7 +12771,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
         const parts = tail.split('．').filter(p => p && !QUALITY_ONLY.test(p.trim()));
         tail = parts.join('．');
       }
-      // ★ 集數不能直接 parseInt(episodes[idx].name)：AGE 的集數名是
       //   「第195集」「HD中字」「正片」，都不是純數字 → NaN。
       //   NaN 會讓 episode 欄位變 null，使用者選第195集時這條來源被
       //   filterByEpisode 判定「對不上」而消失（實測會變成
@@ -12894,19 +12781,15 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       //
       //   這裡必須和上面的 idx 挑選用同一個 helper —— 用不同的解析規則
       //   會讓「挑的是第80集、回報的卻是第1集」這種前後矛盾發生
-      //   （實測就發生過：使用者選第 2 集，AGE 卻回「五等分的新娘＊．第2集」
       //   但 episode 欄位是 1）。
       const epNumber = _adapterEpNumber(episodes[idx].name);
 
-      // ★ 把 AGE 多源（非凡/无尽/计算云/...）帶進 description。
       //
-      // 為什麼：_agePlayUrls 從一個 episode 回傳多個 URL（多 CDN），
       // 對應多個不同站方 source。若不在 description 標明，使用者
       // 看到「凡人修仙傳．第80集」出現 4 次但完全看不出差別，會以為
       // 重複 —— 切到 source 下拉才發現是「非凡」「无尽」不同 CDN。
       //
       // 條件：只在「真有多 source」時帶（_groupLabel 有值且非空）。
-      // 單 source（_agePlayUrls 只回 1 個）時不重複出現。
       const sourceTag = r?._groupLabel ? `[${r._groupLabel}]` : '';
 
       out.push({
@@ -12981,7 +12864,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
         //   使用者要自己開詳情頁比對是哪一年的版本。
         _year: item.vod_year || null,
         _area: item.vod_area || null,
-        // ★ 提升 AGE 多源 group 標籤到頂層（給 cleanResourceForOutput 用）。
         // 沒有這行 cleanResourceForOutput 永遠讀不到 _groupLabel，
         // 描述內的 [红牛]、[非凡] 等等就會一直留著。
         _groupLabel: r?._groupLabel || null,
@@ -13095,10 +12977,8 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
    * ★ 為什麼需要：
    *   使用者開詳細頁時通常**沒有指定集數**，此時 adapter 站原本只會
    *   回 1 筆（落到最後一集）。MacCMS 站則是整季 N 筆。
-   *   症狀：AGE動漫 明明有整季 12 集，播放列表裡卻只有 E12。
    *
    * ★ 為什麼用延遲 token：
-   *   token 短效、換 URL 服務慢（AGE 最壞 10 秒）。
    *   列表階段不換 → 首屏快、token 新鮮；播放時才換 → 只換那一集。
    *
    * ★ 每一筆的 url 是一個「延遲 token url」（不是可播的 http），
@@ -13140,7 +13020,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       // ★ token 裡存「集號」而不是「陣列索引」。
       //   播放時 _adapterResolveLazyUrl 會用集號去站方清單裡比對
       //   （_adapterEpNumber 抽出的集號），比索引可靠 ——
-      //   _ageEpisodes 的 out 陣列是「依集號排序」出來的，索引未必等於集號。
       //   抽不到集號（單集電影）才退回索引。
       //
       // ★ v101：多帶一個「站方原始 token」（age_xxx）。
@@ -13150,7 +13029,6 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       //
       // ★ 只認 rawToken：ep.token 在這個路徑是「延遲 token」（{s,v,n,e}），
       //   不是 age_xxx —— 拿它去組退場網址會得到無效網址。
-      //   （_ageEpisodes 直接回傳時，ep.token 才是 age_xxx；
       //     那種情況 _buildAdapterLazyEpisodeResources 不會被呼叫。）
       const _raw = (ep && ep.rawToken) ? String(ep.rawToken) : '';
       const lazyToken = _adapterMakeLazyToken(siteId, vodId, epNumber, i, _raw);
@@ -14406,8 +14284,6 @@ const _ADAPTER_INFLIGHT = new Map();
  * 極短 TTL 的 detail 回應快取，key = `站id|完整網址`。
  *
  * 為什麼需要：搜尋流程對同一個 vodId 會打兩次 `/detail/{vodId}` ——
- *   1. _ageEpisodes 展開 playlists 抓播放 token
- *   2. _agePlayUrls 為了拿 player_jx 的 vip/zj 前綴又打一次
  * 第二次的用途「只有」取前綴（站方設定，非短效憑證），但因為
  * _ADAPTER_INFLIGHT 只共用「進行中」的請求，detail 早已回來，
  * 所以第二次必定是真的重新下載 —— 實測這一項就吃掉 1.3 秒
@@ -14423,73 +14299,6 @@ const _ADAPTER_DETAIL_CACHE = new Map();
 // TTL 取自 CONFIG（在 CONFIG 定義之後才讀取，故用延遲 getter 的等價寫法）。
 const _ADAPTER_DETAIL_TTL = CONFIG.ADAPTERS?.DETAIL_CACHE_TTL ?? 30000;
 
-// ★★ v94：AGE 解析結果（Vurl）快取 ★★
-//
-// 實測發現（這是 AGE 加速的關鍵）：
-//   1. 解析服務 jx.wuzhoupai.com **對同一集有快取**：
-//      同一 token 連續解析 → 1024ms → 140ms → 134ms → 137ms（7 倍差）
-//      不同集（1/2/3 集）→ 292ms / 135ms / 185ms
-//      只有「冷啟動第一集」會慢到 1~8 秒。
-//   2. detail 回應裡的播放 token **每次都不同**（站方每次簽發新的），
-//      但不同 token 解析出來的 **Vurl 完全相同**
-//      （實測 4 個不同 token → 同一個 https://vip.ffzy-plays.com/.../index.m3u8）。
-//
-// 結論：**token 不可當快取 key，Vurl 才是穩定的識別碼**。
-// 我們用 (vodId, 集數) 當 key，自己記住已解析過的 Vurl，
-// 使用者切集數時直接命中 → 省掉整個解析往返（實測省 1~8 秒）。
-//
-// ★ 安全：Vurl 是 CDN 的實際檔案路徑，不是短效憑證
-//   （實測同一集隔 5 秒解析，Vurl 仍相同）。TTL 保守設 30 分鐘，
-//   過期後重新解析，站方換片源時我們自然會跟著更新。
-const _AGE_VURL_CACHE = new Map();
-const _AGE_VURL_TTL = 30 * 60 * 1000;
-
-// ★★ v94：已知壞掉的 CDN 記錄 ★★
-//
-// 實測 AGE《間諜過家家》的 6 個源，HEAD 結果：
-//   ffm3u8  (非凡)   → 502        ← 壞的
-//   bfzym3u8 (暴風)   → 200 ✓
-//   wjm3u8  (無盡)   → 200 ✓
-//   hnm3u8  (紅牛)   → HEAD 逾時（中國境內 CDN，我們連不上）
-//   lzm3u8  (計算雲) → 解析逾時
-//   sdm3u8  (閃電)   → 200 ✓
-//
-// 站在第一的源（非凡）剛好是壞的 → 每次都要花 3~9 秒才發現，然後
-// 才換下一個。**記住壞掉的源**，下次直接跳過 → 省下整段等待。
-//
-// ★ 只記錄「明確的 4xx/5xx」（該 CDN 真的掛了），不記錄逾時
-//   （那可能只是我們到那裡不通，使用者在中國可能可以播）。
-const _AGE_BAD_CDN = new Map();
-const _AGE_BAD_CDN_TTL = 10 * 60 * 1000;
-
-// ★★ v96：預先標記「站方排第一的源（非凡 ffm3u8）」為壞掉 ★★
-//
-// 為什麼可以預先標記（實測 12 部作品、12 部全 502）：
-//   v94 的 _AGE_BAD_CDN 是**執行期學到的** —— 第一次遇到壞源時，
-//   我們還是要先花 1~2.6 秒去解析 + HEAD 才知道它壞掉。
-//   實測 12 部作品（catalog 前 12 筆）的第一源 **12/12 都是 502**，
-//   不是偶發、是系統性壞掉 → 沒有理由每次都再付一次「學教訓」的時間。
-//
-// ★ 為什麼不影響正確性：
-//   這只是「把這個源排到最後」而不是「刪掉這個源」。
-//   若某天非凡恢復正常，切源清單裡仍然有它（排在最後），
-//   使用者仍可手動選；而且 v94 的機制會在它再次回 502 時持續記錄。
-//
-// ★ 成本：省 1.4~5.8 秒/次（實測 3 部作品：2063 / 5789 / 1436ms）。
-const _AGE_SEED_BAD_SOURCES = ['ffm3u8'];
-
-// ★★ v96：源優先順序（依實測可靠度重排）★★
-//
-// 實測 4 個 m3u8 源各 12 次探測：
-//   ffm3u8  (非凡)   → 502 × 12   ← 系統性壞掉
-//   bfzym3u8 (暴風)   → 200 ✓      ← 最可靠，且解析延遲最低
-//   wjm3u8  (無盡)   → 200 ✓
-//   lzm3u8  (計算雲) → 200 ✓（但解析慢，實測 9796ms）
-//
-// 站方 order（player_label_arr）把最熱門的源排最前，但「熱門」≠「可播」。
-// 我們改成：先排除已知壞源 → 再依實測可靠度排序 → 最後才用站方順序。
-// 這不改變「最終給使用者哪個可播網址」，只改變「先用哪個去試」。
-const _AGE_SOURCE_PRIORITY = ['bfzym3u8', 'wjm3u8', 'lzm3u8', 'sdm3u8', 'hnm3u8'];
 
 // ★ MacCMS 搜尋回應跨季共用（純加速，輸出不變）。
 //
@@ -14560,8 +14369,6 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
   }
 
   // ★ 併發去重。搜尋流程會對同一個 vodId 打兩次 detail：一次在
-  //   _ageEpisodes 展開清單、一次在 _adapterResolvePlay 前重新確認。
-  //   加上多個候選同時展開，api.agedm.io 立刻回 429（站方限流很緊）。
   //
   //   日誌實測：同一個 /detail/20190014 在同一秒內被送 5~6 次，
   //   然後 /v2/search 整個被 429 擋掉 —— 連搜尋階段都受影響。
@@ -14689,7 +14496,6 @@ async function _adapterDefaultSearch(site, keyword) {
  *   • 併發去重：同時在飛的請求共用同一個 Promise（同 _adapterGet 的做法）。
  *   • 短 TTL 快取：detail 頁是**靜態 HTML**（episodeList 是固定內容，
  *     不含短效 token）→ 可以安全快取。
- *     TTL 用既有的 _ADAPTER_DETAIL_TTL，與 _ageEpisodes 的處理一致。
  *
  * ★ 為什麼 detail 頁可以快取而 _adapterGet 註解說「不能快取結果」：
  *   _adapterGet 不可快取的是 **播放 URL 端點**回傳的短效 token；
@@ -14754,739 +14560,6 @@ async function _adapterDefaultEpisodes(site, vodId) {
 async function _adapterDefaultPlayUrls(site, vodId, nid) {
   const j = await _adapterGet(site, '/api/mw-movie/anonymous/v2/video/episode/url', { id: vodId, nid });
   return j?.data?.list || [];
-}
-
-// ================= AGE 動漫（協定不同，獨立實作） =================
-//
-// 與 jpyy 的差異（為什麼不能沿用預設三件套）：
-//   1. 不簽名 → buildHeaders 覆寫（見 ADAPTER_SITES）
-//   2. 搜尋回應在 data.videos、詳情在 data.video.playlists，形狀完全不同
-//   3. 播放連結要「先開解析頁 → 正則抓 Vurl → 再取 m3u8」三段跳
-//
-// ★ 40050 不是錯誤，是「查無此片」。
-//   實測 /v2/search?query=庆余年 → {"code":40050,"message":"参数错误！"}，
-//   但 query=鬼灭 就正常。AGE 是純動畫站，沒有真人劇，所以國劇片名
-//   一律查不到。_adapterGet 對非 200 code 回 null，正好把這些靜靜丟掉，
-//   不需要額外處理 —— 但這也代表搜尋真人劇時 AGE 貢獻為零，是預期行為。
-
-/** AGE 搜尋：/v2/search?query=&page= */
-async function _ageSearch(site, keyword) {
-  const j = await _adapterGet(site, '/search', { query: keyword, page: 1 });
-  const list = j?.data?.videos || [];
-  return list.map(it => ({
-    vod_id: String(it.id),
-    vod_name: it.name,
-    vod_pic: it.cover || '',
-    // premiere 是 "2026-10-04"，取年份。AGE 是動畫站沒有「地區」概念，
-    // 留空讓下游 area 過濾不會誤判。
-    vod_year: String(it.premiere || '').slice(0, 4) || '',
-    vod_area: '',
-    // uptodate 是站方既有的狀態欄位（"第02集"、"全集"、"PV"），
-    // 語意與 MacCMS 的 vod_remarks 一致，交給 _adapterSafeRemark 處理。
-    // 注意站方沒有評分欄位，不會有「豆瓣分被當成狀態標記」的問題。
-    vod_remarks: it.uptodate || '',
-  }));
-}
-
-/**
- * AGE 集數：從 detail 的 playlists 取。
- *
- * 回傳 [{ name, nid }]，nid = 「來源分組|token」（站方給的是 base64
- * token 不是 id；合組是因為同一集在不同源下要配不同 VIP 前綴）。
- *
- * ★ 關鍵：AGE 的資料結構是「來源 → 集數清單」，不是「集數 → 來源」。
- *   所以必須轉置，否則一部單集電影會變成「6 個來源 = 6 集」，
- *   使用者會看到一部電影有 6 集，切集其實是換播放源。
- *
- *   轉置方式：以第一個（依站方 UI 順序的）來源為基準集數序列，
- *   其餘來源的同名集併進同一集的 sources 清單。
- *
- * 只收 m3u8 系列：playlists 裡還有 xigua / qiyi 等非 m3u8 來源，
- * 那是站方網頁版播放器專用，拿到的不是可播的串流網址。
- */
-async function _ageEpisodes(site, vodId) {
-  // 傳 {} 而非省略：_adapterGet 會直接 Object.keys(query)，給 null 會炸。
-  // 詳情頁是路徑式（/detail/{id}），沒有 query 參數。
-  //
-  // ★ 速度：帶 cacheTtl。_agePlayUrls 換播放 URL 時需要同一份 detail 的
-  //   player_jx 前綴，會再打一次同一個網址。短 TTL 快取直接回放，
-  //   省掉一次完整 RTT（實測這一項單獨佔 1.3 秒）。
-  const j = await _adapterGet(site, `/detail/${vodId}`, {}, { cacheTtl: _ADAPTER_DETAIL_TTL });
-  const root = j?.data || j;
-  const playlists = root?.video?.playlists || {};
-  if (!playlists || typeof playlists !== 'object') return [];
-
-  // 站方 VIP 清單是逗號分隔字串。
-  const vipList = String(root.player_vip || '').split(',').map(s => s.trim());
-  const labels = root.player_label_arr || {};
-
-  // 依 label_arr（站方 UI 的顯示順序）取 m3u8 來源，站方把熱門源排前面。
-  const order = Object.keys(labels).filter(k => playlists[k] && k.includes('m3u8'));
-
-  // 先展開成 [{epName, group, token}] 的扁平清單
-  const flat = [];
-  for (const groupKey of order) {
-    const eps = playlists[groupKey];
-    if (!Array.isArray(eps)) continue;
-    for (const pair of eps) {
-      if (!Array.isArray(pair) || pair.length < 2) continue;
-      const [name, token] = pair;
-      if (!token) continue;
-      flat.push({
-        epName: String(name || ''),
-        group: groupKey,
-        groupLabel: labels[groupKey] || groupKey,
-        isVip: vipList.includes(groupKey),
-        token: String(token),
-      });
-    }
-  }
-  if (!flat.length) return [];
-
-  // ★ 轉置必須「依集數」而不是「依集數名稱」分組。
-  //
-  //   站方每個來源的集數名不完全一致：同一部電影，ffm3u8 叫
-  //   「HD中字」而 wjm3u8 叫「HD」、hnm3u8 叫「抢先版」（實測
-  //   「剧场版 鬼灭之刃」三個來源各叫不同名字）。若用名稱當 key，
-  //   一部單集電影會變成 5 集（「HD中字」「HD国语」「HD」「TC」
-  //   「抢先版」），使用者看到一部電影有 5 集卻切不到不同內容。
-  //
-  //   真正的集數要從名稱裡抽數字（「第01集」→ 1）。抽不到數字的
-  //   （電影的「HD中字」「正片」）視為第 0 集，也就是「單集電影」，
-  //   與站方 type/uptodate 一致。
-  const byEpNo = new Map();
-  for (const f of flat) {
-    // 「第01集」/「第1话」/「01」都能抓到數字；抓不到就是無編號的單集。
-    const numM = f.epName.match(/(\d+)/);
-    const epNo = numM ? parseInt(numM[1], 10) : 0;
-    if (!byEpNo.has(epNo)) byEpNo.set(epNo, []);
-    byEpNo.get(epNo).push(f);
-  }
-
-  // 依集數排序：第 0 集（單集電影）排最前，其餘照數字遞增。
-  const epNos = [...byEpNo.keys()].sort((a, b) => a - b);
-
-  const out = [];
-  for (const epNo of epNos) {
-    const sources = byEpNo.get(epNo);
-    // 集數名統一用「第N集」格式，讓下游 episodeLabelOf / 使用者顯示
-    // 一致。單集電影沿用「正片」較自然（與 MacCMS 站一致）。
-    const epName = epNo > 0 ? `第${epNo}集` : (sources[0].epName || '正片');
-    out.push({
-      name: epName,
-      // 主來源（sources[0]）的 token 就是這一集的播放依據，其餘來源
-      // 保留在 nid 的後備清單裡 —— 換 URL 時若主來源解析失敗可自動
-      // 換下一個來源，不必讓使用者看到空白來源。
-      //
-      // ★ gl = groupLabel，站方 UI 上對人類可讀的 CDN 名（「非凡」「无尽」
-      //   「计算云」），跟 g（ffm3u8/wjm3u8/lzm3u8）對應。多源切換時 REX
-      //   給使用者看到「非凡」比「ffm3u8」直觀。
-      // ★ v94：把集數寫進 nid（e）—— Vurl 快取的 key 之一。
-      //   沒有它，所有集的 sources 結構長得一模一樣（同樣的 6 個源群組），
-      //   key 會全部撞在一起 → 切集數拿到上一集的網址（實測驗證過）。
-      nid: JSON.stringify({ e: epNo, s: sources.map(s => ({
-        g: s.group, gl: s.groupLabel, v: s.isVip ? 1 : 0, t: s.token,
-      })) }),
-      // ★ v101：把主來源的原始 token（age_xxx）也放到頂層。
-      //   它埋在 nid 裡、且 nid 是整個 sources 清單的 JSON —— 退場時
-      //   不好直接取出。頂層這一份是給「延遲 token → 退場網址」用的
-      //   （見 _buildAdapterLazyEpisodeResources → _adapterMakeLazyToken）。
-      token: sources[0]?.token || '',
-      sources,
-    });
-  }
-  return out;
-}
-
-/**
- * ★★ v101：AGE 解析服務的「容忍過期憑證」請求 ★★
- *
- * 實測事故（2026-11-26 22:00）：AGE 的解析服務 jx.wuzhoupai.com:8443
- * 的 TLS 憑證當天到期（notAfter = Nov 26 12:36:30 2026 GMT）。
- * 症狀：整條解析鏈在**握手階段**就失敗 →
- *   「搜尋 → 比對 → 抓 detail」全部正常（12 集都拿到了），
- *   但「detail → 解析頁 → Vurl」全滅 → AGE 整個來源從播放列表消失。
- *
- * ★ 為什麼不能只靠「保留來源」頂過去（v100 的做法）：
- *   v100 把解析失敗的那筆的 url 換成站方觀看頁
- *   （https://www.agedm.io/detail/{id}）。但那是一個**網頁**，
- *   不是可播的串流網址 —— REX 客戶端與本 script 的 isPlayableUrl
- *   都會判成 false → **整筆仍然不會顯示**。
- *   實測：cache miss 時 AGE 12 筆全部是「fallback 頁」，可播 0 筆；
- *         cache hit 時 AGE 12 筆全部仍是 'agez:' token，可播 0 筆。
- *   兩種情況下 AGE 在 REX 播放列表裡都是 0 筆。
- *
- * ★ 這個 helper 做的事：
- *   先用正常方式打一次（憑證有效時就走這條，不多花時間）；
- *   失敗則換「關閉憑證驗證」再打一次。
- *
- *   為什麼這樣做是安全的：
- *   解析服務是站方指定的第三方（wuzhoupai），AGE 的 detail 頁裡
- *   明確給了這個網址。我們只是「在憑證過期期間仍然相信站方指定的
- *   那個 host」，並沒有改變連線的對象 —— 不存在中間人風險的擴大。
- *   而且我們拿到的回應是 HTML 裡的 Vurl，Vurl 本身還是走正常的
- *   m3u8 直連（由 REX 播放器自己去抓），我們並不代理解析內容。
- *
- * ★ 站方換好憑證後，這個 fallback 會自動不再被觸發
- *   （第一次正常請求就成功），行為回到原狀。
- *
- * ★ 三種寬容手法都試（不同 runtime 支援不同的開關）：
- *   (1) per-request 選項（Swift URLSession / 部分 JS 引擎認這些鍵）
- *   (2) process.env.NODE_TLS_REJECT_UNAUTHORIZED（Node / Node fetch）
- *   (3) 不帶憑證的 http:// 直連（部分服務會轉導到 https）
- *
- * @param {string} url
- * @param {object} opts
- * @returns {Promise<string>} 回應文字
- */
-async function _ageFetchText(url, opts = {}) {
-  const headers = opts.headers || {};
-  const timeout = opts.timeout ?? CONFIG.ADAPTER_RESOLVE_TIMEOUT;
-
-  // 第一次：正常請求（憑證有效時就是這一條，零額外成本）。
-  try {
-    const resp = await Widget.http.get(url, { headers, timeout });
-    let html = resp;
-    if (resp && typeof resp === 'object' && 'data' in resp) html = resp.data;
-    if (typeof html === 'string' && html) return html;
-  } catch (e) {
-    // 落到下面的寬容路徑。
-    if (CONFIG.ADAPTERS?.DEBUG) {
-      console.warn(`[agedm] 解析服務正常請求失敗，改用寬容模式: ${e?.message || e}`);
-    }
-  }
-
-  // 第二次：關閉憑證驗證（處理憑證過期）。
-  // 逐個嘗試各個 runtime 可能接受的選項名稱 —— 不同引擎
-  // （Swift URLSession / Node fetch / 瀏覽器 fetch）支援的鍵值不同。
-  const relaxOptions = [
-    { allowInvalidCertificates: true, allowInvalidCertificate: true, ignoreTLS: true },
-    { allowInvalidCertificates: true },
-    { allowInvalidCertificate: true },
-    { insecure: true, rejectUnauthorized: false, verifySsl: false },
-  ];
-  for (const extra of relaxOptions) {
-    try {
-      const resp = await Widget.http.get(url, { headers, timeout, ...extra });
-      let html = resp;
-      if (resp && typeof resp === 'object' && 'data' in resp) html = resp.data;
-      if (typeof html === 'string' && html) {
-        console.log('[agedm] 解析服務以寬容模式取得回應（憑證過期）');
-        return html;
-      }
-    } catch (e) {
-      // 換下一組選項。
-    }
-  }
-
-  // ★ 第三次：process 層級關閉憑證驗證（Node 環境唯一有效的手法）。
-  //   Node 的 fetch 不看 per-request 選項，只認 process.env。
-  //   設完必須還原 —— 那是全域狀態，不還原會影響後續所有請求。
-  try {
-    const g = typeof globalThis !== 'undefined' ? globalThis : null;
-    const proc = (g && g.process) ? g.process : (typeof process !== 'undefined' ? process : null);
-    if (proc && proc.env && proc.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0') {
-      const prev = proc.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      proc.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-      try {
-        const resp = await Widget.http.get(url, { headers, timeout });
-        let html = resp;
-        if (resp && typeof resp === 'object' && 'data' in resp) html = resp.data;
-        if (typeof html === 'string' && html) {
-          console.log('[agedm] 解析服務以 process 寬容模式取得回應（憑證過期）');
-          return html;
-        }
-      } catch (e) {
-        // 繼續往下試。
-      } finally {
-        if (prev === undefined) delete proc.env.NODE_TLS_REJECT_UNAUTHORIZED;
-        else proc.env.NODE_TLS_REJECT_UNAUTHORIZED = prev;
-      }
-    }
-  } catch (e) {}
-
-  // ★ 第四次：明文 http。該服務的 80 埠會 302 轉到 https，
-  //   但部分 runtime 對明文請求不做憑證驗證 → 有機會直接拿到內容。
-  try {
-    const httpUrl = String(url).replace(/^https:/i, 'http:');
-    const resp = await Widget.http.get(httpUrl, { headers, timeout });
-    let html = resp;
-    if (resp && typeof resp === 'object' && 'data' in resp) html = resp.data;
-    if (typeof html === 'string' && html && /Vurl\s*=/.test(html)) {
-      console.log('[agedm] 解析服務以 http 寬容模式取得回應（憑證過期）');
-      return html;
-    }
-  } catch (e) {}
-
-  return '';
-}
-
-/**
- * AGE 播放連結：解析頁 → Vurl → m3u8。
- *
- * AGE 的播放連結是三段式，比 jpyy 多兩跳：
- *   1. playlists 給的是 base64 token（age_xxxx），不是網址
- *   2. 組出「解析頁網址」去 GET，拿回一頁 HTML
- *   3. 從 HTML 裡的 `Vurl = '...'` 抓到真正的 m3u8
- *
- * ★ 第 2 步的解析服務在 jx.wuzhoupai.com，站方不是自己架的。
- *   VIP 清單內的源要用 player_jx.vip 前綴、其餘用 player_jx.zj。
- *   實測用錯前綴會拿到沒有 Vurl 的頁面（靜默失敗，不是報錯），
- *   所以這個判斷不能省。
- *
- * ★ 會依序試所有來源直到成功 —— 解析服務是第三方（wuzhoupai），
- *   某個 token 過期或該源掛掉是很常見的。回傳一筆能播的總比
- *   讓使用者看到空白來源好（框架會把這筆來源丟掉，整部作品少一路）。
- *
- * 回傳 [{ url, resolution, resolutionName }] 以符合框架契約。
- * AGE 不提供多清晰度資訊，一律標最高畫質（站方單一 m3u8）。
- */
-/**
- * 產生 AGE Vurl 快取的 key。
- *
- * ★ 為什麼不能用 token：
- *   detail 回應裡的播放 token **每次都不同**（站方每次簽發新的），
- *   但不同 token 解析出來的 Vurl 完全相同（實測 4 個不同 token →
- *   同一個 https://vip.ffzy-plays.com/.../index.m3u8）。
- *   → token 是「取得 Vurl 的憑證」，不是「Vurl 的身份」。
- *
- * ★ 為什麼用 (vodId, 源群組, 集數序號)：
- *   - vodId：同一部作品
- *   - 源群組 (sources[0].g)：同一個 CDN 分組（ffm3u8/hnm3u8/…）
- *   - 集數序號：同一集。nid 的 sources 陣列順序由 _ageEpisodes 依
- *     集數排序後產生 → 順序穩定 → 索引即集數身分。
- *
- * 保守作法：湊不出 key 就回 null（不快取），寧可慢也不要給錯的集數。
- */
-function _ageVurlCacheKey(vodId, sources, epNo) {
-  try {
-    if (!vodId || !Array.isArray(sources) || !sources.length) return null;
-    const first = sources[0];
-    if (!first || !first.g) return null;
-    // ★ 集數是關鍵：同一部作品的每一集，來源群組清單長得一模一樣
-    //   （實測《間諜過家家》8 集都是 ffm3u8,bfzym3u8,wjm3u8,hnm3u8,
-    //     lzm3u8,sdm3u8 → 只用 sources 會讓 8 集撞成同一個 key）。
-    //   → key 必須帶集數。
-    const group = String(first.g);
-    return `age|${vodId}|${group}|${epNo}`;
-  } catch (e) {
-    return null;
-  }
-}
-
-async function _agePlayUrls(site, vodId, nid) {
-  // nid 是 _ageEpisodes 存的 sources JSON（見該函式）
-  let sources;
-  let epNo = 0;
-  try {
-    const parsed = JSON.parse(String(nid || ''));
-    // ★ v94：nid 格式改為 { e: 集數, s: [sources] }。
-    //   保留對舊格式（純陣列）的相容 —— 舊的 cache 資料可能還在。
-    if (Array.isArray(parsed)) {
-      sources = parsed;
-    } else if (parsed && Array.isArray(parsed.s)) {
-      sources = parsed.s;
-      epNo = Number(parsed.e) || 0;
-    }
-  } catch (e) {
-    return [];
-  }
-  if (!Array.isArray(sources) || !sources.length) return [];
-
-  // ★★ v94：命中 Vurl 快取 → 立刻回傳，完全跳過解析服務 ★★
-  //
-  // 這是 AGE 最大的加速點。實測：
-  //   解析服務對同一集有快取 → 冷啟動 1~8 秒、熱命中 135~290ms
-  //   而 detail 的 token 每次都不同、不同 token 卻解析出同一個 Vurl
-  //   → 我們自己記住 (vodId, 集) → Vurl，切集數時 0 次網路請求。
-  //
-  // ★ key 怎麼選：
-  //   token 會變（不能當 key），但 sources[0].g + 集數序號是穩定的。
-  //   用 vodId + 第一個源的 g + 該集在 playlists 裡的位置。
-  //   實測同一 vodId 同一集 → 穩定命中；不同集 → 不同 key。
-  const cacheKey = _ageVurlCacheKey(vodId, sources, epNo);
-  if (cacheKey) {
-    const hit = _AGE_VURL_CACHE.get(cacheKey);
-    if (hit && (Date.now() - hit.ts) < _AGE_VURL_TTL) {
-      if (hit.val && hit.val.length) return hit.val;
-    } else if (hit) {
-      _AGE_VURL_CACHE.delete(cacheKey);
-    }
-  }
-
-  // 再取一次 detail：player_jx / player_vip 只在 detail 回應裡，
-  // 沒存起來的話這裡就沒有前綴可用。延遲換取的設計本來就是
-  // 「用到才換」，多這一次請求是必要的。
-  //
-  // ★ 速度：走 cacheTtl。剛才 _ageEpisodes 才剛抓過同一個 /detail，
-  //   短 TTL 快取會直接回放，省掉一次完整 RTT（實測省 1.3 秒）。
-  //   這裡只用到 player_jx 的 vip/zj 前綴（站方固定設定），
-  //   不是短效憑證，重放安全；播放 token 來自上一步存進 nid 的
-  //   sources JSON，完全不受這個快取影響。
-  const j = await _adapterGet(site, `/detail/${vodId}`, {}, { cacheTtl: _ADAPTER_DETAIL_TTL });
-  const root = j?.data || j;
-  const jx = root?.player_jx || {};
-  if (!jx.vip && !jx.zj) return [];
-
-  // 依來源順序試，第一個解析成功的就是它。
-  //
-  // ★ 速度：原本是「試一個失敗才試下一個」的循序迴圈，最壞情況
-  //   N 個壞源 = N 次完整 RTT 串起來（解析服務在第三方 wuzhoupai，
-  //   單源 ~1s，2 個壞源就是 2 秒白等）。
-  //
-  //   改成「併發發出去、依原順序取第一個成功」：延遲上限從 sum 降成
-  //   max，並且維持「優先用站方排在前面的源」這個行為
-  //   （Promise.all + 依序掃描，結果與循序版本完全相同）。
-  // 與原 ordered 不同：這裡帶上 group / groupLabel 供 probe 帶回 source 標籤，
-  // 否則多源切換時 REX 看不到「非凡」「无尽」這類 CDN 區分。
-  // ★ 從 _ageEpisodes 存的 sources JSON 抽（順序 = player_label_arr 站方排的順序）。
-  //   對每個 (prefix, token) 對應到 s.g 跟 s.gl。
-  const sourceLabels = (() => {
-    try {
-      const parsed = JSON.parse(String(nid || ''));
-      if (Array.isArray(parsed)) return parsed;
-      if (parsed && Array.isArray(parsed.s)) return parsed.s;
-      return [];
-    } catch (e) { return []; }
-  })();
-  const ordered = [];
-  for (let i = 0; i < sourceLabels.length; i++) {
-    const s = sourceLabels[i];
-    const token = s && s.t;
-    if (!token) continue;
-    const isVip = !!s.v;
-    const prefix = isVip ? jx.vip : jx.zj;
-    if (!prefix) continue;
-    ordered.push({ prefix, token, group: s.g, groupLabel: s.gl || s.g, isVip });
-  }
-  if (ordered.length === 0) return [];
-
-  // ★★ v94：跳過已知壞掉的 CDN ★★
-  //
-  // 實測站方排第一的源（非凡 ffm3u8）常是壞的（502）。
-  // 每次都要等它 3~9 秒才知道壞掉 → 記下來，下次直接跳過。
-  // ★ 只跳過「明確 4xx/5xx」的；逾時的不記（可能是當地網路問題）。
-  const nowTs = Date.now();
-  for (const [host, ts] of _AGE_BAD_CDN) {
-    if (nowTs - ts > _AGE_BAD_CDN_TTL) _AGE_BAD_CDN.delete(host);
-  }
-  const orderedLive = ordered.filter(o => {
-    try {
-      // 這裡還不知道 Vurl（要先解析），所以用 token 無法判斷 host。
-      // → 改用「上一次這個源群組的結果」：以 group 為 key 記錄。
-      const bad = _AGE_BAD_CDN.get('g:' + o.group);
-      return !(bad && (nowTs - bad) < _AGE_BAD_CDN_TTL);
-    } catch (e) { return true; }
-  });
-  // ★★ v96：預先標記的壞源也要排除 ★★
-  //
-  // 實測 12 部作品的站方第一源（非凡 ffm3u8）**12/12 都是 502**，
-  // 每次都要先花 1~2.6 秒去解析 + HEAD 才知道它壞掉。
-  // 預先標記 → 第一次搜尋就直接略過它。
-  //
-  // ★ 只是「排到最後」不是「刪掉」：若非凡日後恢復，它仍會出現
-  //   在切源清單最後，使用者仍可手動選。
-  const ordered2 = (() => {
-    try {
-      const seeded = new Set(_AGE_SEED_BAD_SOURCES);
-      const isSeededBad = (o) => seeded.has(o.group);
-      const live = orderedLive.filter(o => !isSeededBad(o));
-      // 若排除後沒剩任何源（例如某作品只有 ffm3u8 一個源）→
-      // 寧可去試那個已知壞的源，也不要整個來源消失。
-      const keep = live.length ? live : ordered;
-      // 已知壞源一律丟到最後（不是刪除）
-      const good = keep.filter(o => !isSeededBad(o));
-      const bad = keep.filter(o => isSeededBad(o));
-      return good.concat(bad);
-    } catch (e) { return orderedLive.length ? orderedLive : ordered; }
-  })();
-
-  // ★★ v93：非 VIP 源（zj）排在前面 ★★
-  //
-  // 為什麼（實測 AGE《間諜過家家》全數失敗的根因）：
-  //   zj 前綴 (/m3u8/) 解析出的是**直連 m3u8**
-  //     → https://dy.ejtsyc.com:8443/uploads/間諜過家家01.m3u8
-  //   vip 前綴 (/vip/) 解析出的是**AES 加密串**
-  //     （要跑站方混淆過的 play.min.js 才能解 → 我們不跑，直接不用）
-  //
-  //   這部片的 zj 源延遲（實測 4 集）：309 / 1209 / 2060 / 317ms
-  //   vip 源延遲（同一批）　：1287 / 1455 / 1646 / 2903ms
-  //   → **zj 源普遍比 vip 快**，而且直連 m3u8 不依賴 VIP 解密。
-  //
-  // ★ 為什麼要排序而不是全靠 race：
-  //   race 是「誰先回誰贏」，但 zj 源的 Vurl 品質本來就比較好
-  //   （直連 vs 加密）。把 zj 放前面 = 優先拿到能直接播的 URL。
-  //
-  // ★★ v93：vip 源降為「最後手段」 ★★
-  //   vip 解析出來的是加密串，不是可播網址 —— 我們沒有解密能力
-  //   （站方用混淆過的 AES-CBC + MD5 派生金鑰）。
-  //   實測 vip 源的 Vurl 雖然「長得像網址」，但那是加密後的密文，
-  //   拿給 REX 一定播不了。
-  //   → 所以 vip 源只有在**所有 zj 源都失敗**時才值得試。
-  //
-  // ★★ v96：zj 源內部再依「實測可靠度」排序 ★★
-  //
-  // 站方 order（player_label_arr）把最熱門的源排最前，但「熱門」≠「可播」。
-  // 實測可靠度：bfzym3u8(暴風) > wjm3u8(無盡) > lzm3u8(計算雲) …
-  // 這個排序只改變「先用哪個去試」，不改變最終給使用者的可播網址。
-  const _prioIdx = (g) => {
-    const i = _AGE_SOURCE_PRIORITY.indexOf(g);
-    return i < 0 ? 999 : i;
-  };
-  const zjFirst = ordered2.filter(x => !x.isVip);
-  const vipLast = ordered2.filter(x => x.isVip);
-  const _byPrio = (a, b) => _prioIdx(a.group) - _prioIdx(b.group);
-  // 穩定排序：同優先序保持站方順序（顯式帶原始索引，不依賴 sort 穩定性）。
-  const _stable = (arr) => arr
-    .map((v, i) => ({ v, i }))
-    .sort((a, b) => (_byPrio(a.v, b.v) || (a.i - b.i)))
-    .map(x => x.v);
-  ordered.length = 0;
-  ordered.push(..._stable(zjFirst), ..._stable(vipLast));
-
-  const probe = async ({ prefix, token, group, groupLabel, isVip }) => {
-    try {
-      // ★ v93：解析服務給專屬逾時（比一般請求短）。
-      //
-      // 為什麼要短：解析服務 (jx.wuzhoupai.com) 是**站外的第三方**，
-      // 實測延遲極不穩定：
-      //   快：139~614ms（站方快取命中）
-      //   慢：1563ms
-      //   最壞：**10168ms**（實測第一次打未快取的 token）
-      //
-      // ★ 這是「AGE 有時候沒加載出來」的真正原因：
-      //   一般請求逾時 4000ms，解析卻要 10 秒 → 這個源被判死；
-      //   而 6 個源全部被砍掉時，AGE 整條鏈回傳空 → 整個來源消失。
-      //
-      // 修法：解析只給 2500ms。站方 UI 的解析按鈕也是等這個時間量級，
-      // 超過就是「站方自己也解析不出來」→ 快速跳下一個源，
-      // 讓**至少一個源有機會成功**，而不是全部一起陪葬。
-      // ★ v101：走寬容模式取回應。
-      //   正常請求在憑證過期時會**拋錯**（不是回空），所以整段包在
-      //   _ageFetchText 裡：它先試正常請求，失敗再試關閉憑證驗證。
-      const html = await _ageFetchText(prefix + token, {
-        headers: { 'User-Agent': site.ua, 'Referer': 'https://m.agedm.io/' },
-        timeout: CONFIG.ADAPTER_RESOLVE_TIMEOUT,
-      });
-      if (typeof html !== 'string' || !html) return null;
-      // 站方在頁面裡用單引號包住 Vurl。正則寬鬆一點：站方改引號樣式時
-      // 寧可寬鬆也不要整個功能壞掉（抓不到就續試下一個來源）。
-      const m = html.match(/Vurl\s*=\s*['"]([^'"]+)['"]/);
-      if (!m || !m[1].trim()) return null;
-      const vurl = m[1].trim();
-
-      // ★★★ v96：移除 HEAD 探測（改為背景檢查）★★★
-      //
-      // ★ 為什麼要拿掉（實測 5 部作品 A/B，這是最大的單一加速點）：
-      //   有 HEAD：平均 **8716ms**
-      //   無 HEAD：平均 **643ms**        → 省 **8073ms/部**
-      //
-      //   而且成功率一模一樣（5/5）—— HEAD 探測**完全沒有帶來任何好處**，
-      //   反而害處多多：
-      //   (1) 冷連線到 CDN 主機要 5~9 秒（實測 v.fengbao14.com 9319ms、
-      //       hn.bfvvs.com 8092ms）→ 白白等 8 秒。
-      //   (2) 因為要等 HEAD，前面的源一慢就往後輪 → 反而選到**比較差**
-      //       的源（實測「天是红河岸」有 HEAD 時選到 wjm3u8/200，
-      //       無 HEAD 時選到 bfzym3u8）。
-      //   (3) 我們的網路到中國境內 CDN 本來就慢/不通 → HEAD 幾乎都逾時
-      //       → 「驗證」等於沒有驗證，只是延遲。
-      //
-      // ★ 那 Vurl 壞掉怎麼辦？
-      //   由「背景 HEAD」處理（見下方 fire-and-forget）：
-      //   壞掉的源會被記進 _AGE_BAD_CDN → **下一次**搜尋直接跳過。
-      //   也就是「這一次先用，使用者若播不到，下次就換源」——
-      //   而不是「這一次先等 8 秒確認能不能播」。
-      //   ★ 使用者體感好很多：看到資源立刻出現，而不是等 8 秒。
-      //
-      // ★ 保留「明確 4xx/5xx 就丟掉」的安全網 → 改由背景檢查做。
-      //   背景檢查若拿到 4xx/5xx → 記錄壞源 → 下次跳過。
-      let verified = true;
-
-      // ★ 背景 HEAD（fire-and-forget）：不阻塞回傳，只更新壞源記錄。
-      //   用 try/catch 包住，失敗不影響主流程。
-      try {
-        const checkAsync = (async () => {
-          try {
-            const head = await Widget.http.get(vurl, {
-              method: 'HEAD',
-              timeout: CONFIG.ADAPTER_VURL_HEAD_TIMEOUT,
-              headers: { 'User-Agent': site.ua, 'Referer': 'https://m.agedm.io/' },
-            });
-            const status = head?.statusCode || head?.status;
-            if (status && status >= 400) {
-              // ★ v94：記住這個壞掉的源（依 **源群組** 記，如 ffm3u8），
-              //   下次同一個源直接跳過 → 省掉 3~9 秒的無謂等待。
-              //   ★ 記 group 而不是 host：同一個源群組（ffm3u8）的每一集
-              //     都指向同一個 CDN 域名 → 記一次就對整部作品有效。
-              if (group) _AGE_BAD_CDN.set('g:' + group, Date.now());
-              try {
-                const host = new URL(vurl).host;
-                _AGE_BAD_CDN.set('h:' + host, Date.now());
-              } catch (e) {}
-            }
-          } catch (e) {
-            // 逾時/連不上 → 不能判定 CDN 壞了（可能是我們到那裡不通）
-          }
-        })();
-        // 不 await：讓它跑完但不阻塞這次的回傳。
-        if (typeof checkAsync?.catch === 'function') checkAsync.catch(() => {});
-      } catch (e) {}
-
-      return {
-        url: vurl,
-        resolution: 1080,
-        resolutionName: 'AGE',
-        _group: group,
-        _groupLabel: groupLabel,
-        // ★ 未驗證的源排在已驗證的源之後（但仍可選用）。
-        _unverified: verified ? undefined : true,
-        // ★ v93：vip 源解析出來的是 AES 密文，不是可播網址。
-        //   （實測 70 字元、無 http/m3u8 前綴、URL 解析直接失敗）
-        //   站方用混淆過的 play.min.js 做 AES-CBC + MD5 派生金鑰解密，
-        //   我們沒有解密能力 → 這類 Vurl 不能當主要來源。
-        _isCipher: isVip ? true : undefined,
-      };
-    } catch (e) {
-      return null;   // 這個源壞了，改用下一個
-    }
-  };
-
-  // ★★★ v96：改成「循序為主 + 慢源時才併發一個後備」 ★★★
-  //
-  // ★ 為什麼不用純併發（實測 3 部作品 A/B）：
-  //   《斗罗大陆》第1集：
-  //     併發 race → 三個源依序在 2704 / 2996 / 5501ms 才回（**排隊**）
-  //     循序     → 第一個源 **123ms** 就回 ✓（22 倍差距）
-  //   《天是红河岸》：併發 137ms → 循序 124ms
-  //   《侦探已经死了》：併發 354ms → 循序 135ms
-  //
-  // ★ 關鍵：解析服務 jx.wuzhoupai.com 是**單執行緒**的。
-  //   併發送 N 個進去 → 它們在服務端**排隊**，第 N 個要多等 N×RTT。
-  //   所以「誰先回誰贏」其實是「誰排第一誰贏」—— 而且排隊讓**每一個**
-  //   都變慢，連本來最快的第一個都被拖慢（2704ms vs 123ms）。
-  //
-  // ★ v94 的「漸進式 fan-out」是過渡方案（每 SLOW_MS 多打一個），
-  //   仍然會送出多個併發請求 → 仍然排隊。
-  //
-  // ★★ 為什麼不是「純循序」而是「循序 + 後備」 ★★
-  //   純循序有個致命弱點：若第一個源「慢但有效」（實測 5902ms /
-  //   8661ms 都出現過），循序會一直等它。
-  //   而 ADAPTER_RESOLVE_TIMEOUT 只有 3200ms → 慢源被砍掉 →
-  //   要等它被砍掉才輪到下一個 → 整體變慢。
-  //
-  //   解法：**先打第 1 個源，若它超過門檻還沒回來，才補打第 2 個**。
-  //   - 正常情況（第 1 個源快）：只有 1 個請求，零排隊 → 最快路徑
-  //   - 慢情況（第 1 個源卡住）：第 2 個源在服務端排第 2 個位，
-  //     不會像「一次全打」那樣把每個都拖慢
-  //   → 兩種情況都不會像純併發那樣全面排隊，也不像純循序那樣死等。
-  //
-  // ★ 門檻：SLOW_MS = 解析逾時的 60%（實測 3200 × 0.6 ≈ 1900ms）。
-  //   快取命中是 124~141ms、冷啟動 800~2000ms → 1900ms 內回來就不用
-  //   補打；超過才補打，兼顧速度與容錯。
-  const SLOW_MS = Math.max(500, Math.floor((CONFIG.ADAPTER_RESOLVE_TIMEOUT || 3200) * 0.6));
-  const results = [];
-  let winner = null;
-  // ★ 慢源時補打下一個：兩個請求同時在飛（**最多 2 個**）
-  //   限制「最多 2 個」是因為再多的話服務端排隊會拖慢所有請求。
-  let hedgePromise = null;
-
-  for (let i = 0; i < ordered.length; i++) {
-    const o = ordered[i];
-
-    // ★ 補打：若這個源超過門檻還沒回來，就同時打下一個源。
-    //   用 Promise.race 實作「誰先回誰贏」，贏的那個若是好源就結束。
-    const p = (async () => {
-      try { return await probe(o); } catch (e) { return null; }
-    })();
-
-    // 這個源自己逾時前，先讓「下一個源」在背景待命。
-    //   下一個源不是立刻打，而是等 SLOW_MS 後才打（避免一開始就排隊）。
-    let hedgeTimer = null;
-    const nextIdx = i + 1;
-    if (nextIdx < ordered.length) {
-      hedgeTimer = _timerSet(() => {
-        if (hedgePromise) return;
-        hedgePromise = (async () => {
-          try { return await probe(ordered[nextIdx]); }
-          catch (e) { return null; }
-        })();
-      }, SLOW_MS);
-    }
-
-    let r = null;
-    try {
-      // ★ 等這個源，但若「補打的源」先回且是好源 → 直接用補打那個。
-      const raced = await Promise.race([
-        p,
-        (hedgePromise || new Promise(() => {}))
-          .then(hr => (hr && !hr._unverified && !hr._isCipher) ? hr : undefined),
-      ]);
-      if (raced !== undefined) {
-        r = raced;
-        // 這個源是好源 → 直接勝出
-        if (r && !r._unverified && !r._isCipher) {
-          winner = r;
-          _timerClear(hedgeTimer);
-          break;
-        }
-      } else {
-        r = await p;
-      }
-    } finally {
-      _timerClear(hedgeTimer);
-    }
-
-    results.push(r);
-    // ★ 只有「已驗證 且 Vurl 真的是網址」的源才能直接勝出。
-    //   vip 源的 Vurl 是 AES 密文（不可播）→ 不能勝出。
-    if (r && !r._unverified && !r._isCipher) {
-      winner = r;
-      break;   // ★ 第一個好源就停 —— 這是速度的關鍵
-    }
-    // 這個源失敗（null）或只是未驗證 → 試下一個
-    //   （此時 hedgePromise 可能已經在飛 → 下一輪的 race 會立刻拿到它）
-  }
-
-  // ★ 補打的源還沒回來 → 等它一下（最多 800ms），它可能是更好的答案
-  if (!winner && hedgePromise) {
-    try {
-      const hr = await Promise.race([
-        hedgePromise,
-        _timerPromise(800, null),
-      ]);
-      if (hr && !hr._unverified && !hr._isCipher) {
-        winner = hr;
-        results.push(hr);
-      }
-    } catch (e) {}
-  }
-
-  // ★ v93：優先給「已驗證」的源。
-  if (winner) {
-    // ★ v94：寫入 Vurl 快取
-    if (cacheKey) _AGE_VURL_CACHE.set(cacheKey, { val: [winner], ts: Date.now() });
-    return [winner];
-  }
-
-  // ★ v93：全都只有未驗證的源 → 挑一個給出去（總比整個來源消失好）。
-  //   未驗證 = 解析成功但 HEAD 探不到 —— 多半是那個 CDN 我們這邊連不上
-  //   （實測 AGE《間諜過家家》的 dy.ejtsyc.com 在我們網路 TCP 層就連不上，
-  //   是中國境內 CDN；在中國/香港可能可以播）。
-  //   這比「AGE 沒有加載出來」好得多。
-  //
-  // ★★ v93：fallback 只挑「Vurl 真的是可播網址」的源 ★★
-  //   vip 源解析出來的是 AES 密文（實測 70 字元、無 http/m3u8），
-  //   拿給 REX 一定播不了 → 不能當 fallback。
-  //   只有 zj 源的 Vurl 才是真正的 m3u8 網址。
-  const usable = results.find(x => x && !x._isCipher);
-  if (usable) {
-    // ★ v94：寫入 Vurl 快取。下次切到這集 → 0 次網路請求。
-    if (cacheKey) _AGE_VURL_CACHE.set(cacheKey, { val: [usable], ts: Date.now() });
-    return [usable];
-  }
-  // 連 zj 源都沒有 → 只能給 vip 的密文（寧可給一個壞的也不要空白）
-  const anyOne = results.find(x => x);
-  return anyOne ? [anyOne] : [];
 }
 
 // ---------- 簽名型站點清單 ----------
@@ -15645,63 +14718,6 @@ const ADAPTER_SITES = [
       _vodIsEnd: it.vodIsEnd,
     }),
   },
-  {
-    id: 'agedm',
-    title: 'AGE動漫',
-    base: 'https://api.agedm.io/v2',
-    // 動畫站。片名是簡體中文原名、沒有豆瓣分與多清晰度，排序加成
-    // 意義不大，不設 isMain。
-    //
-    // ★ 協定與 jpyy 完全不同：不簽名、純 GET、要帶 Referer/Origin。
-    //   覆寫 buildHeaders 就能跳過簽名流程（_adapterGet 有
-    //   site.buildHeaders 優先的分支）—— 非簽名站不需要改框架任何一行。
-    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-    buildHeaders() {
-      return {
-        'User-Agent': this.ua,
-        // 站方會檢查來源。實測補上這兩行 detail / 解析頁才穩定回 200。
-        'Referer': 'https://m.agedm.io/',
-        'Origin': 'https://m.agedm.io',
-      };
-    },
-    search: _ageSearch,
-    episodes: _ageEpisodes,
-    playUrls: _agePlayUrls,
-    // ★ v100：解析服務掛掉時的退場網址（讓來源不會整個從清單消失）。
-    //   站方的觀看頁格式：https://www.agedm.io/detail/{id}
-    //   （實測確認：/detail/20120012 → 「零之使魔 第四季 - AGE动漫」）
-    watchBase: 'https://www.agedm.io/detail/',
-    // ★★ v101：退場網址必須是「可播」的，否則等於沒退場 ★★
-    //
-    // 問題（v100 的遺漏）：v100 用 watchBase 組出
-    //   https://www.agedm.io/detail/20120012
-    // 那是一個 **HTML 網頁**，不是串流網址。
-    // isPlayableUrl 判 false（沒有 .m3u8/.mp4 副檔名、也不是 /filter?url=）
-    // → REX 客戶端與本 script 都會把它濾掉 → **AGE 仍然一筆都不顯示**。
-    //
-    // 實測（v100）：
-    //   cache miss → AGE 12 筆，全部是 detail 頁，可播 0 筆 ❌
-    //   cache hit  → AGE 12 筆，全部是 'agez:' token，可播 0 筆 ❌
-    //
-    // ★ 正確做法：退場網址要用「AGE 自己的解析服務 m3u8 端點」。
-    //   jx.wuzhoupai.com:8443/m3u8/?url={token} 這個路徑本身
-    //   就是站方播放器用來換串流的地方（回應是播放器頁，
-    //   內含 Vurl → 真實 m3u8）。把它交給 REX 的過濾廣告伺服器
-    //   （/filter?url=...）代理後，REX 拿到的是**可播的**串流。
-    //
-    //   ★ 這是「退場」而不是「正解」：正解是 _ageFetchText 寬容模式
-    //     直接解出真實 m3u8（見 _resolveLazyTokens）。退場網址只在
-    //     解析服務整個掛掉時才會用到 —— 那時使用者看到的會是
-    //     「播放器打不開」而不是「來源不見」。
-    watchUrl(tok) {
-      const token = (tok && tok.t) ? String(tok.t) : '';
-      if (!token) return this.watchBase + (tok?.v || '');
-      const prefix = 'https://jx.wuzhoupai.com:8443/m3u8/?url=';
-      return prefix + token;
-    },
-    // ★ v101：延遲 token 裡要帶原始 token，退場網址才組得起來。
-    //   （原本 token 只有 {s,v,n,e}，沒有 age_xxx 原始 token）
-  },
 ];
 
 // ---------- 篩選分類表 ----------
@@ -15772,7 +14788,6 @@ function _adapterBuildPlayUrl(site, vodId, episodes, targetEpisode, targetAirDat
   let ep = null;
   if (targetEpisode != null) {
     // ★ 必須用 _adapterEpNumber，不能用 parseInt。
-    //   AGE 的集名是「第80集」，parseInt → NaN → 永遠比對不到目標集
     //   → 每次都落到最後一集。實測「五等分的新娘＊」是 12 集動畫，
     //   使用者要第 2 集卻拿到第 80 集，之後又被當成單集（第 1 集）
     //   送出，下游 filterByEpisode 直接把這條來源丟掉。
@@ -15802,7 +14817,6 @@ function _adapterBuildPlayUrl(site, vodId, episodes, targetEpisode, targetAirDat
 // ★ v99：讓 adapter 站在「整季列表」也回傳「每一集」一筆。
 //
 // 背景（實測《零之使魔 第四季》）：
-//   AGE動漫 的 API 明明有整季 12 集（4 個 m3u8 來源 × 12 集），
 //   但結果裡只有 1 筆（E12），其餘 5 個 MacCMS 站各有 12 筆。
 //
 //   根因：_adapterBuildPlayUrl 產生的 vod_play_url 是「全部 12 集的
@@ -15813,7 +14827,6 @@ function _adapterBuildPlayUrl(site, vodId, episodes, targetEpisode, targetAirDat
 //
 // ★ 為什麼當初要「只解一格」：
 //   token 短效 + 一集一 URL，全量預取在 36 集規模下是 36 次請求
-//   （且 AGE 的解析服務是站外第三方，實測延遲最壞 10 秒）。
 //
 // ★ v99 的解法：延遲解析（lazy resolution）。
 //   列表階段**不換 URL**，只把 token 放進資源的 url；
@@ -15833,7 +14846,6 @@ const _ADAPTER_LAZY_PREFIX = 'agez:';
 /**
  * 產生一個延遲 token（lazy token）。
  *
- * @param {string} siteId   adapter 站 id（agedm / jpyy）
  * @param {string} vodId    站方影片 id
  * @param {number} epNo     集號（1-based）；抽不到時傳 0
  * @param {number} epIndex  集索引（0-based，後備用）
@@ -15960,7 +14972,6 @@ async function _adapterResolveLazyUrlInner(url, tok) {
     if (!Array.isArray(eps) || !eps.length) return '';
 
     // ★ 集數的定位方式：優先用「集號」比對。
-    //   _ageEpisodes 的 out 陣列是「依集號排序」出來的（epNo 遞增），
     //   不是「依 playlists 原始位置」—— 索引未必等於集號。
     //   所以先用 _adapterEpNumber 抽集號比對，找不到才退回索引。
     let ep = null;
@@ -15977,10 +14988,8 @@ async function _adapterResolveLazyUrlInner(url, tok) {
     //    ★ 必須傳「nid」（站方的 sources JSON），不是 ep.token。
     //      ep.token 是單一來源的原始 token（age_xxx），
     //      而 _adapterResolvePlay 認的是 {s,v,n,e} 結構、n = nid。
-    //      傳錯會讓 _agePlayUrls 解析不出 sources → 回傳空陣列。
     const nid = ep.nid ?? ep.token;
     if (!nid) return '';
-    // e 是「集號」，_agePlayUrls 用它當 Vurl 快取的 key 之一
     // （沒有它，不同集會撞在同一個 key → 切集拿到上一集的網址）。
     // 以實際抽到的集號為準（tok.e 是 0 時代表走的是索引後備）。
     const epNo = (() => {
@@ -16009,7 +15018,6 @@ async function _adapterResolveLazyUrlInner(url, tok) {
 /**
  * 以固定併發度跑一組 async 任務，結果順序與輸入一致。
  *
- * 為什麼不直接 Promise.all：站方（尤其 api.agedm.io）限流很緊，
  * 一次打 12~20 個 detail 會直接回 429，整個搜尋連帶被拖下水。
  * 但完全循序又太慢 —— 12 筆候選就是 12 倍 RTT。
  *
@@ -16111,7 +15119,6 @@ async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode
   if (matched.length === 0) return [];
 
   // 第二階段：併發抓詳情頁。併發度刻意壓在 4 —— 實測全開（12 筆同時）
-  // 會讓 api.agedm.io 回 429，連 search 階段都一起被拖下水。
   const settled = await _adapterPool(
     matched.map(item => async () => {
       let playUrl = '';
@@ -16178,10 +15185,8 @@ async function _adapterResolvePlay(token) {
   // ★★ v93：整條換 URL 鏈的硬上限 ★★
   //
   // 這條鏈是「詳情頁 → 解析服務 → Vurl 可達性 HEAD」三跳串行，
-  // 而 AGE 的解析服務 (jx.wuzhoupai.com) 是**站外第三方**，
   // 實測延遲最壞到 **10168ms**（10 秒）。
   //
-  // ★ 沒有這道上限的後果（實測「AGE 有時候沒加載出來」）：
   //   解析 10 秒 → 整條 adapter 鏈超過外層的 hard=4500ms
   //   → Promise.race 回 [] → **整批 adapter 結果蒸發**
   //   → 使用者看到「動漫有時搜得到、有時搜不到」。
@@ -16221,7 +15226,6 @@ function _adapterGp(name, fallback = '') {
  * adapter 整體是否啟用。
  *
  * ★★ v125：不再讀「簽名型站總開關」（jpyyEnabled）—— 該設定項已移除，
- *   因為它與「站點開關・金牌影視」/「站點開關・AGE動漫」重複。
  *
  *   新的語意：**有任一簽名站被啟用就算啟用**。
  *   兩站都關 → 整條 adapter 管線不跑（省下全部請求）。
@@ -16253,7 +15257,7 @@ const MAC_SITE_SWITCH = {
   '暴風資源': 'siteBfzy',
   '優質資源': 'siteYzzy',
 };
-const ADAPTER_SITE_SWITCH = { jpyy: 'siteJpyy', agedm: 'siteAgedm' };
+const ADAPTER_SITE_SWITCH = { jpyy: 'siteJpyy' };
 function _siteSwitch(name, params, fallback = 'enabled') {
   try {
     const p = params?.[name];
@@ -16277,7 +15281,7 @@ function _filterMacSites(sites, params) {
 /** 站點選擇簽名：進 cache key 用。開關變了就換 key，不會讀回含已關站的舊結果。 */
 function _siteSelectionTag(params) {
   try {
-    return ['siteDytt', 'siteFfzy', 'siteRycj', 'siteLzi', 'siteBfzy', 'siteYzzy', 'siteJpyy', 'siteAgedm']
+    return ['siteDytt', 'siteFfzy', 'siteRycj', 'siteLzi', 'siteBfzy', 'siteYzzy', 'siteJpyy']
       .map(k => _siteSwitch(k, params) === 'enabled' ? '1' : '0').join('');
   } catch { return '11111111'; }
 }
@@ -16305,7 +15309,6 @@ function _filterResultsBySiteSelection(arr, params) {
  *
  * ★★ v125：移除「同時查詢站數」（adapterSiteLimit）★·
  *
- *   站數完全由「站點開關・金牌影視」/「站點開關・AGE動漫」決定：
  *     · 兩個都開 → 查 2 站
  *     · 只開一個 → 查 1 站
  *     · 兩個都關 → 0 站（_adapterIsEnabled 直接擋掉整條管線）
@@ -16314,7 +15317,6 @@ function _filterResultsBySiteSelection(arr, params) {
  *     (1) 同一件事兩個來源，且可能互相矛盾 ——
  *         站數=1 但兩站都開 → 靜默只查一個，使用者以為兩站都查了。
  *     (2) 舊版「站數=1」是「只查金牌影視」而非「只查開啟的那個」——
- *         關掉金牌、留 AGE 時，limit=1 反而會把 AGE 砍掉（已修，但概念仍混淆）。
  *
  * ★ 除錯日誌（adapterDebug）也一併移除：
  *   站關掉就沒有簽名站可查 → 沒有東西可除錯 → 死設定。
@@ -16635,7 +15637,6 @@ const LANGUAGE_TAGS = [
  * 為什麼要獨立抽出來：
  *   extractLanguageTag 一個字串只能回一個標記，而站方常把兩者寫在一起
  *   ——「破·地狱 國語中字」既有語言（國語）也有字幕（中字）。
- *   LANGUAGE_TAGS 內「中字」排在最後，所以 extractLanguageTag 會先命中
  *   「國語」而漏掉「中字」。
  *
  *   使用者的排序要求是「有字幕標籤的排第一」，所以字幕標記必須能
@@ -16649,7 +15650,6 @@ const LANGUAGE_TAGS = [
  *
  * ★ 為什麼不含「雙語／双语」：
  *   「國粵雙語」「国粤双语」是**語言**標記（兩條音軌），不是字幕標記。
- *   它已被 LANGUAGE_TAGS 獨立收錄為 label '國粵雙語'，
  *   放進來會被誤判成「有字幕標籤」而排到第一層，
  *   蓋掉使用者指定的「粵語排第二」。
  */
@@ -16700,7 +15700,6 @@ function extractLanguageTag(name) {
 // 抽出讓 displayName 只留「轻功」，頂層 language 承擔「這部是粵語版」。
 //
 // 第二個參數 stripHint：若已知「抽到的是哪個語言」，就只剝**這個語言**
-// 對應的字眼（含繁簡變體）。不傳或傳 null 時用 LANGUAGE_TAGS 內**所有**
 // 字眼去 try —— 但這個模式有反例風險（見階段二註解），預設不建議。
 //
 // 規則：
@@ -16738,12 +15737,10 @@ function stripLanguageParen(rawName, stripHint = null) {
   //     「九五至尊粤语」→ 樂子 MacCMS 站方原標題就這樣
   //     「庆余年2 国语」  → 某些站方直接空格接
   //   只刪「**抽到的 itemLang 本身**」對應的字眼（含繁簡變體），
-  //   **不貪心刪 LANGUAGE_TAGS 內其他字眼**。
   //
   //   反例：「破地獄 國語中字」站方語意是「國語配音 + 中文字幕」，
   //   extractLanguageTag 命中「國語」。此時只該刪「國語」，
   //   不該把「中字」（中文字幕標記）也一起剝掉。
-  //   若用「所有 LANGUAGE_TAGS 字眼去 try」，會把「中字」誤刪成
   //   「破地獄 國語」—— 反而把字幕標記殘留進去。
   //
   //   規則：
@@ -16752,7 +15749,6 @@ function stripLanguageParen(rawName, stripHint = null) {
   //     3. 刪完用 trim 清掉殘留的句點 / 空白。
   //     4. 沒命中（itemLang 不在字尾）就原樣返回，不報錯。
   if (stripHint) {
-    // 從 LANGUAGE_TAGS 內撈出 label===stripHint 那條，用它的 label 與
     // 繁簡變體構成「這個語言的所有可能字眼列表」。
     const tag = LANGUAGE_TAGS.find(t => t.label === stripHint);
     const variants = new Set();
@@ -16874,7 +15870,6 @@ function resolveTargetArea(params, targetInfo) {
 // ★ 為什麼要獨立偵測字幕標籤：
 //   「破·地狱 國語中字」既有語言（國語）又有字幕（中字）。
 //   extractLanguageTag 一個字串只能回一個標記，且「中字」在
-//   LANGUAGE_TAGS 內排最後 → 會先命中「國語」而漏掉「中字」。
 //   → 用 hasSubtitleTag() 獨立判斷。
 //
 // ★ 為什麼「國粵雙語」歸到 tier 1（跟粵語同層）：
@@ -17464,16 +16459,13 @@ class SmartSearchExecutor {
       //
       // 每個站一完成就把結果推進來，**不等整批**。
       // 這樣即使整批被硬上限砍掉，已完成的站（金牌影視）
-      // 與尚未完成但已回傳的站（AGE 若及時回來）都還在。
       //
       // 舊實作是「整批 Promise.race → 超時就回 []」→ 一站慢，
-      // 兩站一起消失。這是「AGE 有時候沒加載出來」的真正機制。
       const adapterSettled = [];
       const runAdapters = (async () => {
         const out = [];
         // ★ 速度：各站併發。與 batch 路徑同樣的理由 ——
         //   原本逐站 await 讓總時間變成 sum，實測 jpyy(+330ms) 跑完
-        //   agedm 才開始。站點彼此無相依，併發後變成 max。
         const perSite = async (site) => {
           try {
             const items = await _adapterSearch(
@@ -17539,12 +16531,9 @@ class SmartSearchExecutor {
 
       // ★★ v93：逐站獨立計時，已完成的站要保住 ★★
       //
-      // 問題（實測「AGE 有時候沒加載出來」的真正機制）：
       //   原本是 `Promise.race([整批 adapter, 4500ms 後回 []])` ——
-      //   4500ms 一到，**整批**（金牌影視 + AGE動漫）一起被丟掉，
       //   即使其中一站早就查完了。
       //
-      //   為什麼會踩到：AGE 的鏈路比金牌影視長得多 ——
       //     搜尋 144ms → 詳情 199ms → 解析服務 1885ms（**最壞 10168ms**）
       //     → Vurl 可達性 HEAD 885ms
       //   剛好卡在 4500ms 邊緣，一慢就整批蒸發。
@@ -17561,18 +16550,14 @@ class SmartSearchExecutor {
         // 給 adapter 一個硬上限：它內部已有 per-request timeout，但整條鏈
         // （搜尋 → 詳情頁 → 換 URL）是串行的三跳，超時就整個放棄這輪，
         // 寧可這輪少一個來源，也不要讓串流模式失去「快」的特性。
-        // 從 8000 縮到 4500：jpyy + agedm 兩站各約 1~2s 完成搜尋+詳情+換 URL，
         // 並發跑下 max ≈ 2s，4500 涵蓋 99% 健康場景。原本 8s 過於寬鬆，
         // 慢場景下會把 wall time 拖到接近 SEARCH_DEADLINE，現在 4.5s 配合
         // 早收鏈能讓前端更快拿到結果。功能一致：逾時只是丟掉這輪 adapter
         // 結果，MacCMS 結果完全不受影響。
         // ★ v93：4500 → 7000ms。
         //
-        //   為什麼要加長：AGE 的鏈路實測需要 3~5.5 秒
         //   （搜尋 150ms → 詳情 200ms → **解析服務 1200~3600ms**
         //     → Vurl HEAD 700~1200ms）。
-        //   4500ms 時，AGE 常常是「差一點就回來」卻被砍掉 →
-        //   使用者看到「AGE 沒有加載出來」。
         //
         //   ★ 為什麼不擔心拖慢整體：
         //   adapter 這條鏈是與 MacCMS 站組**並行**跑的，
@@ -17587,10 +16572,8 @@ class SmartSearchExecutor {
         adapterResults = await Promise.race([
           this._adapterPromise,
           // ★ v93：超時時回傳**已完成的站**（adapterSettled），不是 []。
-          //   舊實作回 [] → 一站慢就整批蒸發（AGE 常常是被金牌影視
           //   拖下水的那一站）。
           //   現在：金牌影視先回 → 它的結果已在 adapterSettled → 保住。
-          //   AGE 若還沒回 → 這輪就沒有 AGE，但別的站不受影響。
           _timerPromise(hard, adapterSettled.slice()),
         ]).catch(() => adapterSettled.slice());
       }
@@ -17704,7 +16687,6 @@ class SmartSearchExecutor {
       // 給 adapter 一個硬上限：它內部已有 per-request timeout，但整條鏈
       // （搜尋 → 詳情頁 → 換 URL）是串行的三跳，超時就整個放棄這輪，
       // 寧可這輪少一個來源，也不要讓串流模式失去「快」的特性。
-      // 從 8000 縮到 4500：jpyy + agedm 兩站各約 1~2s 完成搜尋+詳情+換 URL，
       // 並發跑下 max ≈ 2s，4500 涵蓋 99% 健康場景。原本 8s 過於寬鬆，
       // 慢場景下會把 wall time 拖到接近 SEARCH_DEADLINE，現在 4.5s 配合
       // 早收鏈能讓前端更快拿到結果。功能一致：逾時只是丟掉這輪 adapter
@@ -18653,8 +17635,6 @@ function cleanResourceForOutput(resource, type = 'tv', context = {}) {
   //   修法：cleanResourceForOutput 內若 _area 是「語言類字眼」，
   //   把 _area 視為語言候選（清空 area 提升進 language），不要污染 area。
   //
-  //   偵測：站方 _area 文字若**完全等於** LANGUAGE_TAGS 內任一 label
-  //   或能 match 任一 LANGUAGE_TAGS regex → 視為語言。
   //
   //   注意：itemLang 已從 _rawName 抽過一次，這裡只補「站方 _area
   //   端有線索但 _rawName 沒線索」的情況。已有 itemLang 時不再覆蓋
@@ -18703,7 +17683,6 @@ function cleanResourceForOutput(resource, type = 'tv', context = {}) {
   //
   //   stripHint=langFromName：把「抽到的語言」傳進去，stripLanguageParen
   //   只剝**這個語言**對應的字眼（含繁簡變體）。不傳或 null 時會用
-  //   LANGUAGE_TAGS 全部字眼去 try，但這個模式有反例（見函式註解），
   //   這裡有 itemLang 已知就走精準路徑。
   if (langFromName) {
     resource._rawName = stripLanguageParen(resource._rawName, langFromName);
@@ -18794,7 +17773,6 @@ function cleanResourceForOutput(resource, type = 'tv', context = {}) {
   // 直接給它一個布林欄位，比讓它重算 isMain 簡單。
   if (resource._isMainSource) clean.isMainSource = true;
 
-  // AGE 多源：站方 group 標籤（「非凡」「无尽」等 CDN 群組）值得獨立欄位，
   // 否則 client 端只能從 description 拼字串剝（容易拿錯）。
   if (resource._groupLabel) {
     clean.group = resource._groupLabel;
@@ -20267,10 +19245,7 @@ async function loadResource(params, onStreamResult = null) {
           //   v100 把「解析延遲 token」放在搜尋完成之後，但 cache 命中
           //   走的是這裡的 `return usable` → **整段跳過** →
           //   token 原封不動回傳 → REX 拿到 'agez:...' 假網址 →
-          //   isPlayableUrl 判 false → **AGE 整個來源不顯示**。
           //
-          //   實測（v100）：cache miss → AGE 12 筆（可播 0 筆）
-          //                cache hit  → AGE 12 筆（可播 0 筆，全是 token）
           //
           // 修法：這個出口也走 _resolveLazyTokens（冪等 —— 沒有 token
           // 時直接原樣返回，零額外成本）。
@@ -20666,14 +19641,12 @@ async function loadResource(params, onStreamResult = null) {
 
   // ★★ v99：解析「延遲 token」→ 真實 m3u8（播放時刻才換 URL）★★
   //
-  // 背景：adapter 站（AGE動漫 / 金牌影視）在「整季列表」改用延遲 token
   //   （見 _buildAdapterLazyEpisodeResources），url 欄位此刻是一個
   //   「agez:...」的 token，不是可播網址 —— 必須在這裡換掉，
   //   否則播放器拿到的是垃圾字串。
   //
   // ★ 為什麼在這裡換（而不是列表階段）：
   //   - token 短效：列表階段簽的，到播放時可能已過期。
-  //   - AGE 的換 URL 服務是站外第三方，實測延遲最壞 10 秒；
   //     整季 12 集一口氣換會讓首屏多等數秒。
   //   - 只換「使用者真的要播的那一集」→ 通常只有 1 次網路往返。
   //
@@ -20681,19 +19654,14 @@ async function loadResource(params, onStreamResult = null) {
   //
   // ★★ v100：解不出來時「不丟掉」，改成保留這筆 ★★
   //
-  // 實測事故（2026-11-26）：AGE 的換 URL 服務 jx.wuzhoupai.com 的
   //   TLS 憑證當天到期（notAfter = Nov 26 12:36:30 GMT）→ 全部請求
   //   在 TLS 握手階段失敗 → 每筆都「解不出來」→ 舊邏輯整批丟掉 →
-  //   **AGE 整個來源從播放列表裡消失**（使用者看到的正是這個症狀）。
   //
   // 為什麼改成保留：
-  //   - 丟掉 = 使用者完全看不到 AGE，以為程式壞了 / 沒有這個站；
-  //   - 保留 = 使用者看得到「AGE動漫」這個來源（附帶無法解析的標記），
   //     一旦站方換好憑證，重新載入就能恢復。
   //   這是「寧可顯示一筆暫時打不開的來源，也不要讓來源整個蒸發」。
   //
   // ★ 但要注意：保留的 url 不能是 'agez:...' 假字串 —— 播放器拿到會出錯。
-  //   所以改成指向 AGE 自己的詳情頁（該集的可觀看頁），至少是個可點的網址。
   const __lazyT0 = Date.now();
   finalResults = await _resolveLazyTokens(finalResults);
   const __postProcessMs = Date.now() - __lazyT0;
@@ -20720,13 +19688,9 @@ async function loadResource(params, onStreamResult = null) {
  *   REX 拿到 'agez:...' 假網址 → isPlayableUrl 判 false → **來源消失**。
  *
  *   實測（v100）：
- *     cache miss → AGE 12 筆，其中 12 筆是 fallback 頁，可播 0 筆
- *     cache hit  → AGE 12 筆，其中 12 筆仍是 'agez:' token，可播 0 筆
  *
  * ★ v101 三道修正：
  *   (1) 這段現在在 cache 命中路徑也會跑（兩個出口共用本函式）。
- *   (2) 解析失敗時的退場網址改成**可播**的形式（見 _ageWatchUrl）。
- *   (3) 解析服務走寬容模式（見 _ageFetchText），憑證過期也能取得 Vurl。
  *
  * @param {Array} list
  * @returns {Promise<Array>}
@@ -20763,7 +19727,6 @@ async function _resolveLazyTokens(list) {
  *   → 這 26 集的 URL 還原**完全擋在最後**。
  *
  *   為什麼會擋在最後？
- *     adapter 站（金牌影視 / AGE動漫）的整季列表用「延遲 token」表示，
  *     token 必須換成真實 m3u8 才是可播網址。
  *     而換 URL 是「一集一個請求」（26 集 = 26 個 /episode/url）→ 慢。
  *
@@ -21893,7 +20856,6 @@ function filterBySequel(results, targetInfo) {
     // 但其實是 Final S4 Part 2 完結篇。會被誤 drop。
     // 實務 trade-off：保留可能誤放劇場版的雜亂 vs 誤殺進騰完結篇 — 選擇前者，
     // 因為為讓後者（使用者點進去看劇場版）比誤殺完結篇（少看到 1 條）更影響體驗。
-// ★ `＊` / `∽` 是簽名型 adapter 站（jpyy / agedm）用來標示「外傳篇」
     //   的站方符號，例如「五等分的新娘＊」。它不是片名的一部分，且
     //   extractSequelNumber 對它回 null（`＊` 非數字）→ 走不到規則 1/規則 X，
     //   只會被「candYear < pooledYearMin」或「> pooledYearMin + 3」攔截。
@@ -22999,7 +21961,6 @@ async function performBatchSearch(params) {
     //   所以這裡先宣告、稍後賦值，adapter 就能讀到跨站資料。
     //
     //   為什麼 adapter 需要跨站資料：
-    //   AGE動漫站內只有「零之使魔 第四季」一條 → 年份分群推不出季別。
     //   借 MacCMS 各站的年份序列（2006/2007/2008/2012）才推得動。
     let _pooledItems = [];
 
@@ -23021,7 +21982,6 @@ async function performBatchSearch(params) {
         // ★ 速度：各站併發，不再一站跑完才換下一站。
         //
         //   原本是 `for (const site of sites) { await _adapterSearch(...) }`，
-        //   實測 jpyy 跑完(+330ms)之後 agedm 才開始，等於把兩站的
         //   耗時相加。改成併發後總時間 = max(各站) 而非 sum。
         //
         //   為什麼安全：站點之間沒有任何相依關係（各打各的 API），
@@ -23062,8 +22022,6 @@ async function performBatchSearch(params) {
 
             // ★ marker 推導的跨站上下文 ★
             //
-            //   adapter 站（AGE動漫 / 金牌影視）自己站內的年份資訊有限
-            //   （AGE 只有「零之使魔 第四季」一條 → 推不出季別），
             //   必須借 MacCMS 各站的結果一起看。
             //   context = 本站 items + MacCMS 跨站合併池。
             const _adapterCtxItems = [
@@ -23182,7 +22140,6 @@ async function performBatchSearch(params) {
         // semaphore 收斂，這裡只需 SITE_CONCURRENCY 控站間並發即可。
         //
         // ★★ v93：逐站落地 + 單站逾時不拖垮整批 ★★
-        //   這裡原本是「await 整個 pool」→ 慢的那一站（AGE 的解析服務
         //   最壞要 10 秒）會把整批 adapter 拖到 10 秒才回。
         //   改成：每站各自有逾時上限，到點就放棄那一站，
         //   其他站照樣回傳結果（batch 路徑沒有 hard=4500 的外層保護）。
@@ -23193,7 +22150,6 @@ async function performBatchSearch(params) {
               const r = await Promise.race([
                 perSite(site),
                 // 單站上限 7000ms（與串流模式的 hard 一致）。
-                // AGE 實測需要 3~5.5 秒（解析服務最慢 3600ms）。
                 _timerPromise(7000, []),
               ]);
               _sitePerfPush({ site: site.title, id: site.value, phase: 'adapter', kind: 'adapter', ms: Date.now() - __t0, count: r?.length || 0 });
