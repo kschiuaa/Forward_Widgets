@@ -754,14 +754,43 @@ function _prewarmTmdbAliases(baseName, type) {
 
     // ★ fire-and-forget 觸發實際查詢 → 結果寫進內存 + storage。
     _tmdbAliasInFlight.add(cacheKey);
-    _fetchTMDBAliasesAsync(base, type, cacheKey)
-      .finally(() => _tmdbAliasInFlight.delete(cacheKey));
+    _startTmdbAliasFetchShared(base, type, cacheKey);
 
     console.log(`[TMDB-diag] 預熱別名: "${base}" (${type})`);
     return true;
   } catch (e) {
     return false;
   }
+}
+
+/**
+ * 統一的 TMDB 別名 fetch 入口。
+ *
+ * ★★ Forward 2.9 效能修正：預熱 / Fast / Blocking 三條路徑原本各自呼叫
+ *    _fetchTMDBAliasesAsync → 同一次搜尋會重複打 /search + 多筆 translations
+ *    （user log 每個 search / translation 都出現兩次，首次搜尋多花 1~2s）。
+ *    這裡用 _tmdbInFlightPromise 共用同一個進行中的 Promise：
+ *      · 第一個 caller 啟動 fetch
+ *      · 後到 caller 直接 await 同一個 Promise，不再發任何 HTTP
+ *      · 完成後清除 map，下一次冷查詢才會重新 fetch
+ */
+function _startTmdbAliasFetchShared(baseName, type, cacheKey) {
+  let p = _tmdbInFlightPromise.get(cacheKey);
+  if (p) return p;
+  p = (async () => {
+    try {
+      await _fetchTMDBAliasesAsync(baseName, type, cacheKey);
+    } catch (e) {
+      if (CONFIG.TMDB.VERBOSE) console.warn('[TMDB] fetch 失敗:', e?.message || e);
+    } finally {
+      _tmdbAliasInFlight.delete(cacheKey);
+    }
+  })();
+  _tmdbInFlightPromise.set(cacheKey, p);
+  p.finally(() => {
+    if (_tmdbInFlightPromise.get(cacheKey) === p) _tmdbInFlightPromise.delete(cacheKey);
+  });
+  return p;
 }
 
 /**
@@ -816,8 +845,7 @@ function getTMDBAliasesFast(baseName, type) {
   // 4. 觸發實際查詢（fire-and-forget）
   if (!_tmdbAliasInFlight.has(cacheKey)) {
     _tmdbAliasInFlight.add(cacheKey);
-    _fetchTMDBAliasesAsync(base, type, cacheKey)
-      .finally(() => _tmdbAliasInFlight.delete(cacheKey));
+    _startTmdbAliasFetchShared(base, type, cacheKey);
   }
 
   return [];
@@ -1079,23 +1107,7 @@ async function getTMDBAliasesBlocking(baseName, type, maxWaitMs = 1500) {
   //   修法：把 in-flight 的 Promise 包進一個「共享變數」，所有 caller 共用同
   //   一個 await。新的 fetch 由第一個 caller 啟動、Promise 物件存在 _tmdbInFlightPromise
   //   上；後續 caller 直接 race 這個 Promise，省去重複 fetch 與重複 timeout 計時。
-  let inflightP = _tmdbInFlightPromise.get(cacheKey);
-  if (!inflightP) {
-    inflightP = (async () => {
-      try {
-        await _fetchTMDBAliasesAsync(base, type, cacheKey);
-      } catch (e) {
-        if (CONFIG.TMDB.VERBOSE) console.warn('[TMDB] fetch 失敗:', e?.message || e);
-      }
-    })();
-    _tmdbInFlightPromise.set(cacheKey, inflightP);
-    // 跑完後清掉 map，後續 cold caller 重新啟動（避免持有舊 Promise 浪費記憶）
-    inflightP.finally(() => {
-      if (_tmdbInFlightPromise.get(cacheKey) === inflightP) {
-        _tmdbInFlightPromise.delete(cacheKey);
-      }
-    });
-  }
+  const inflightP = _startTmdbAliasFetchShared(base, type, cacheKey);
 
   // Race：in-flight 完成（含 CN 別名已寫入 cache）vs 整體 timeout。
   //
@@ -1135,9 +1147,11 @@ async function getTMDBAliasesBlocking(baseName, type, maxWaitMs = 1500) {
       }
       // 讓出 I/O：一個 macrotask 後再檢查 cache / deadline，
       // 不用無限 microtask busy-loop（那只會餓死 Widget.http.get 回調）。
-      if (typeof setImmediate === 'function') setImmediate(_tick);
-      else if (typeof setTimeout === 'function') setTimeout(_tick, 10);
-      else queueMicrotask(_tick);
+      if (typeof setTimeout === 'function') setTimeout(_tick, 10);
+      // Forward 2.9 也沒有 queueMicrotask。microtask 只跑一次就停，
+      // 避免無限 microtask 鏈餓死 I/O；如果沒有 timer，就讓 inflightDoneP
+      // 自己收尾（Network I/O 仍可正常回來）。
+      else if (typeof queueMicrotask === 'function') queueMicrotask(_tick);
     };
     _tick();
   });
@@ -4923,7 +4937,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.9.0",
+  version: "3.0.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
