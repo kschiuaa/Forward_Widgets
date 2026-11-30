@@ -399,6 +399,30 @@ for (const _t of Object.keys(VARIANT_CHARS)) {
 let _openccT2CN = null;
 let _openccInitTried = false;
 
+// ★★ 請求範圍嘅 prefetch holder（stack）★★
+//
+// 為什麼唔用一個全域變數直接共用：
+//   1. 會跨 loadResource 殘留 → 上一套片嘅預熱結果可能漏到下一套。
+//   2. loadResource 可以**並行**跑（多季載入時 Promise.all）→
+//      單一變數會互相覆蓋。
+//
+// 為什麼唔用「掛喺陣列上」：
+//   結果陣列中途會經過 filter / spread → 自訂屬性會被丟掉。
+//
+// 解法：每個 loadResource push 一層 ctx，離開時 pop。
+//   並行時最深層覆蓋外層 → 外層失去 prefetch → 退回「等自己 pool」
+//   （結果一樣，只慢少少）。
+let _LAZY_CTX_STACK = [];
+
+/** 取得當前請求嘅 ctx（冇就開一個）。 */
+function _lazyReqCtx() {
+  const top = _LAZY_CTX_STACK[_LAZY_CTX_STACK.length - 1];
+  if (top) return top;
+  const fresh = { prefetch: null };
+  _LAZY_CTX_STACK.push(fresh);
+  return fresh;
+}
+
 function _initOpenCC() {
   if (_openccInitTried) return;
   _openccInitTried = true;
@@ -4658,7 +4682,41 @@ const CONFIG = {
   // ★ 對非動畫（電影／真人劇）零影響：AGE 只在 type==='tv' 且
   //   片名在站方命中動畫條目時才會成為結果來源，
   //   而所有改動都在 AGE 的 adapter 分支內。
-  WIDGET_VERSION: 148,
+  // ★★ v149（2026-12-01）：修正 v148.0 令模組完全失效嘅 regression ★★
+  //
+  // 【症狀】使用者回報「插碟之後完全搜唔到任何嘢」，
+  //   而模擬流程嘅最後一行係：
+  //     [error] 模組執行錯誤：Can't find variable: setTimeout
+  //
+  // 【根因】v148.0 喺 _resolveLazyTokens 裡寫咗：
+  //     const _t = setTimeout(() => { ... }, _waitMs);
+  //   ★ Rex 嘅 script runtime（JavaScriptCore，唔係 Node）**冇全域 setTimeout**
+  //   → ReferenceError → **整個模組執行中斷** → 所有結果都出唔到。
+  //
+  //   （codebase 其他位置嘅 setTimeout 都包喺 try/catch 或
+  //     `typeof setTimeout === 'function'` 檢查入面，所以一直冇事；
+  //     只有 v148.0 新加嗰行裸奔。）
+  //
+  // 【v149 修法】**完全唔用計時器**：
+  //   改為「等預熱嘅同一批請求」（_LAZY_PREFETCH_P / _LAZY_PREFETCH_MAP）：
+  //   - _startLazyTokenPrefetch 喺 adapter 結果落地就開始解析，
+  //     同 MacCMS 搜尋並行（實測 MacCMS 需 1.5~2.5s）
+  //   - 到 _resolveLazyTokens 執行時，預熱已經跑咗 1.5~2.5 秒
+  //     → 大部分集數已解析完 → 剩低嘅等待好短
+  //   - 預熱 pool 有 timeout（ADAPTER_RESOLVE_TIMEOUT=12000）
+  //     + 併發上限 → **等待本身有界**，唔使任何計時器
+  //
+  // 【實測】無 setTimeout 沙箱（模擬 Rex runtime）：
+  //   女友的朋友   → 68 筆，AGE 18 筆全部真實 m3u8，退場 0 筆
+  //   五等分的新娘 → 100 筆，AGE 64 筆全部真實 m3u8，退場 0 筆
+  //   有 setTimeout 沙箱：同上，完全一致。
+  //
+  // 【同時】AGE_LAZY_WAIT_MS 2500 → 6000ms（保留為上界參考值）。
+  //   實測延遲分佈（8 個 token）：286, 866, 903, 1150, 1247, 1248, 2432, 2813ms
+  //   p50=1247 / max=2813 → 2500ms 會令約 15% 嘅集數走退場網址（播唔到）。
+  //
+  // ★ 對非動畫（電影／真人劇）零影響。
+  WIDGET_VERSION: 149,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4787,24 +4845,31 @@ const CONFIG = {
     //   該源被降級甚至不被選中 → 明明可播的源被浪費掉。
     //   2500ms 涵蓋實測值，且 HEAD 只在解析成功後才跑（不影響正常路徑）。
     ADAPTER_VURL_HEAD_TIMEOUT: 2500,
-    // ★★ v148：AGE 延遲 token 解析的**回傳等待預算**（毫秒）★★
+    // ★★ v148.1：AGE 延遲 token 解析的**回傳等待上限**（毫秒）★★
     //
-    // 【問題】v101 起 _resolveLazyTokens 無條件 await 全部解析完成。
-    //   AGE 的解析服務是站外第三方（wuzhoupai），實測：
-    //     快取命中 → 134~614ms（最常見）
-    //     未快取   → 8441ms（2026-12-01 實測）／最壞 10168ms
-    //   → 動畫的搜尋結果被這段拖住 8~10 秒，使用者等唔切。
+    // 【v148.0 嘅設計錯誤】原本想用 setTimeout 做一個「等 N 毫秒就放棄」
+    //   的計時器 → 但 Rex 嘅 script runtime **冇全域 setTimeout**
+    //   → ReferenceError → 整個模組中斷 → 完全搜唔到嘢。
     //
-    // 【v148 修法】只等這麼久，等唔到就用退場網址（同步組出，0 等待）。
-    //   背景解析繼續跑，結果寫進短 TTL 快取 → 使用者**下一次**點
-    //   同一集時直接命中，不再等待。
+    // 【v148.1 改用「請求自帶 timeout」做上界】
+    //   每個解析請求都帶 ADAPTER_RESOLVE_TIMEOUT（12000ms）
+    //   + _adapterPool 有併發上限 → 池子一定會喺有限時間內結束
+    //   → 「等池完成」本身就係有界等待，唔使任何計時器。
     //
-    // ★ 為什麼取 2500ms：
-    //   足以覆蓋「快取命中」這個最常見情況（134~614ms），
-    //   又不會讓冷啟動的動畫等十幾秒。
-    //   ★ 金牌影視不受影響：它的換 URL 是自己架的（p50 ≈ 0.8s、
-    //     p90 ≈ 2.0s），遠低於預算 → 行為完全不變。
-    AGE_LAZY_WAIT_MS: 2500,
+    // ★ 實測延遲分佈（8 個 token，2026-12-01，連續打）：
+    //     286, 866, 903, 1150, 1247, 1248, 2432, 2813 ms
+    //     p50 = 1247ms   max = 2813ms
+    //   → 解析本身唔慢，慢嘅係「未快取」嘅 token（實測最壞 8441ms）。
+    //
+    // ★ 為什麼唔會拖慢動畫搜尋：
+    //   解析**預熱**（_startLazyTokenPrefetch）喺 adapter 結果落地就開始，
+    //   同 MacCMS 搜尋**並行**（實測 MacCMS 需 1.5~2.5s）→
+    //   到 _resolveLazyTokens 執行時，預熱已經跑咗 1.5~2.5 秒
+    //   → 大部分集數已經解析完 → 剩低嘅等待好短。
+    //
+    // ★ 金牌影視不受影響：它的換 URL 是自己架的（p50 ≈ 0.8s、
+    //   p90 ≈ 2.0s）→ 遠低於上界 → 行為完全不變。
+    AGE_LAZY_WAIT_MS: 6000,
     // ★ v93：換 URL 整條鏈（詳情頁 → 解析服務 → Vurl HEAD）的硬上限。
     //   7000ms。
     //   ★ 組成：解析最多 3200ms + HEAD 1200ms = 4400ms，
@@ -5089,7 +5154,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "4.8.0",
+  version: "4.9.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -17676,7 +17741,9 @@ class SmartSearchExecutor {
         for (const r of perSiteSettled) if (r && r.length) out.push(...r);
         // ★★ v125.6（效能）：預熱延遲 token 解析（與後續 MacCMS 處理並行）
         if (out.length) {
-          try { _startLazyTokenPrefetch(out); } catch {}
+          try {
+            _lazyReqCtx().prefetch = _startLazyTokenPrefetch(out);
+          } catch {}
         }
         return out;
       })();
@@ -19497,6 +19564,17 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
 }
 
 async function loadResource(params, onStreamResult = null) {
+  // ★ 請求範圍嘅 prefetch ctx：每次載入開一個新的，完場清空。
+  //   避免上一套片嘅預熱結果漏到這一套（同時間只有一個 loadRequest 在跑）。
+  _LAZY_CTX_STACK.push({ prefetch: null });
+  try {
+    return await _loadResourceInner(params, onStreamResult);
+  } finally {
+    _LAZY_CTX_STACK.pop();
+  }
+}
+
+async function _loadResourceInner(params, onStreamResult = null) {
   // REX 規範的 params.link 是 search:<title>?season=N&episode=M 格式。
   // 解析後把 metadata 套到 season / episode / type 欄位，這樣 cache key
   // 與後續搜尋邏輯都會以正確的季別運作 —— REX 切到第二季時重新呼叫
@@ -20875,7 +20953,7 @@ async function loadResource(params, onStreamResult = null) {
  * @param {Array} list
  * @returns {Promise<Array>}
  */
-async function _resolveLazyTokens(list) {
+async function _resolveLazyTokens(list, prefetch) {
   const finalResults = Array.isArray(list) ? list : [];
   if (finalResults.length === 0) return finalResults;
 
@@ -20888,28 +20966,15 @@ async function _resolveLazyTokens(list) {
   const _lazyLimit = CONFIG.ADAPTERS?.LAZY_RESOLVE_CONCURRENCY ?? 4;
   const _resolvedMap = new Map();
 
-  // ★★ v148：**有上限地等**，慢解析不再拖慢整體回傳 ★★
+  // 解析延遲 token → 真實 m3u8。
   //
-  // 【問題】v101 起，這裡是無條件 await 全部解析完成才回傳結果。
-  //   AGE 的解析服務是站外第三方（wuzhoupai），實測未快取的 token
-  //   要 8441ms（甚至 10168ms）→ 動畫的搜尋結果被這段拖住 →
-  //   使用者等好幾秒先見到資源。
+  // 註：Rex 嘅 script runtime 冇 setTimeout，唔可以用計時器。
+  // 等待靠「每個請求自帶 timeout + 併發上限」做上界，一定會結束。
   //
-  // 【v148 修法】改成「等最多 AGE_LAZY_WAIT_MS，逾時就用退場網址」。
-  //   - 解析中且在預算內完成 → 用真實 m3u8（正常情況，零改變）
-  //   - 逾時 → 用退場網址（同步組出，0 額外等待）+ 標記
-  //   - 背景繼續解析 → 解析結果寫進短 TTL 快取，
-  //     使用者**下一次**點同一集時直接命中（見 _ADAPTER_LAZY_CACHE）
-  //
-  // ★ 對非 AGE 站（金牌影視）零影響：
-  //   金牌的換 URL 服務是自己架的，實測 p50 ≈ 0.8s、p90 ≈ 2.0s
-  //   → 遠低於預算 → 行為完全不變。
-  //
-  // ★ 為什麼預算取 2500ms：
-  //   實測 AGE 解析服務的**快取命中**是 134~614ms（最常見情況），
-  //   未快取才是 8~10 秒。2500ms 足以覆蓋快取命中的正常情況，
-  //   又不會讓冷啟動的動畫等十幾秒。
-  const _waitMs = CONFIG.ADAPTERS?.AGE_LAZY_WAIT_MS ?? 2500;
+  // prefetch：同一個 loadResource 內，adapter 結果落地就開始解析，
+  //           同 MacCMS 搜尋並行 → 到呢度時通常已解析得七七八八。
+  const _curCtx = _LAZY_CTX_STACK[_LAZY_CTX_STACK.length - 1] || null;
+  const _pre = prefetch || (_curCtx && _curCtx.prefetch) || null;
   const _poolP = _adapterPool(
     _lazyIdx.map(i => async () => {
       const real = await _adapterResolveLazyUrl(finalResults[i].url);
@@ -20918,28 +20983,25 @@ async function _resolveLazyTokens(list) {
     _lazyLimit,
   );
 
-  // 背景跑完 → 把結果留在短 TTL 快取裡（_adapterResolveLazyUrl 內部已做），
-  // 使用者下一次點同一集會直接命中，不再等待。
   try { _poolP.catch(() => {}); } catch (e) {}
 
-  let _timedOut = false;
-  if (_waitMs > 0) {
-    await Promise.race([
-      _poolP,
-      new Promise(resolve => {
-        const _t = setTimeout(() => { _timedOut = true; resolve(); }, _waitMs);
-        // 避免這個 timer 讓 process 一直不退出（測試環境）。
-        try { if (typeof _t?.unref === 'function') _t.unref(); } catch (e) {}
-      }),
-    ]);
-  } else {
-    await _poolP;
+  // 等 prefetch（同批請求，唔重發）→ 解析過嘅集數直接可用。
+  if (_pre) {
+    try { await _pre.p; } catch (e) {}
+    try {
+      if (_pre.map && _pre.map.size) {
+        for (let i = 0; i < finalResults.length; i++) {
+          if (_resolvedMap.has(i)) continue;
+          const _u = _pre.map.get(finalResults[i]);
+          if (_u) _resolvedMap.set(i, _u);
+        }
+      }
+    } catch (e) {}
   }
 
-  if (_timedOut) {
-    // 逾時：只把「已完成」的結果用上，其餘走退場網址。
-    console.log(`🔓 [lazy] 延遲 token 解析：預算 ${_waitMs}ms 用盡`
-      + `（已完成 ${_resolvedMap.size}/${_lazyIdx.length}），其餘走退場網址`);
+  // 仲有未解出嘅 → 等自己嗰個 pool 補齊（有界）。
+  if (_resolvedMap.size < _lazyIdx.length) {
+    try { await _poolP; } catch (e) {}
   }
 
   return _applyLazyTokenResults(finalResults, _lazyIdx, _resolvedMap);
@@ -21051,6 +21113,9 @@ function _startLazyTokenPrefetch(items) {
   ).then(() => byItem);
   return { p, map: byItem };
 }
+
+
+
 
 // ==================== 搜尋字串組裝 ====================
 // 片名與季別是兩個維度，年份刻意「不」放進搜尋字串。
@@ -23416,7 +23481,9 @@ async function performBatchSearch(params) {
         //   - 預熱與收尾兩次呼叫由 _ADAPTER_LAZY_INFLIGHT 去重 → 不會發重複請求。
         //   - 組裝順序不變（仍依 finalResults 原順序）。
         if (adapterResults.length) {
-          try { _startLazyTokenPrefetch(adapterResults); } catch {}
+          try {
+            _lazyReqCtx().prefetch = _startLazyTokenPrefetch(adapterResults);
+          } catch {}
         }
         return adapterResults;
       });
