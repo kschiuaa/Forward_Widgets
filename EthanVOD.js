@@ -4874,7 +4874,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.6.0",
+  version: "2.7.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -14598,13 +14598,22 @@ async function _adapterDefaultEpisodes(site, vodId) {
     const m = html.match(site.episodeRegex || /episodeList.*?\[.*?\}\]\}/);
     if (!m) return [];
     try {
-      const eps = JSON.parse('{"' + m[0].replace(/\\"/g, '"')).episodeList;
+      const parsed = JSON.parse('{"' + m[0].replace(/\\"/g, '"'));
+      const eps = parsed.episodeList;
+      const normalized = Array.isArray(eps)
+        ? eps.map((ep, i) => ({
+            ...ep,
+            // XP / 目前站方用 name；舊版與部分來源用 epName / ep。
+            // 正規化後 _adapterBuildPlayUrl / _adapterEpNumber 不必知道差異。
+            name: ep?.name ?? ep?.epName ?? ep?.ep ?? String(i + 1),
+          }))
+        : [];
       // ★ 只快取「成功解析出清單」的情況；解析失敗不寫 cache，
       //   避免站方改版造成空值被黏住 30 秒。
-      if (Array.isArray(eps) && eps.length) {
-        _ADAPTER_DETAIL_CACHE.set(cacheKey, { val: eps, ts: Date.now() });
+      if (normalized.length) {
+        _ADAPTER_DETAIL_CACHE.set(cacheKey, { val: normalized, ts: Date.now() });
       }
-      return eps;
+      return normalized;
     } catch (e) {
       return [];
     }
@@ -15447,6 +15456,9 @@ const ADAPTER_SITES = [
     id: 'jpyy',
     title: '金牌影視',
     base: 'https://www.jiabaide.cn',
+    // XP 原版是用 site.replace('www','m') 抓行動版詳情頁。
+    // 明確寫出來，避免日後 base 改域名時被自動推導規則改到別的地方。
+    mobileBase: 'https://m.jiabaide.cn',
     signKey: 'cb808529bae6b6be45ecfab29a4889bc',
     // 這類站回傳的資料比 MacCMS 站豐富（豆瓣評分、地區、多清晰度），
     // 給予排序加成。
