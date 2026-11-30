@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 136,
+  WIDGET_VERSION: 137,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.5.0",
+  version: "3.6.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19650,6 +19650,18 @@ async function loadResource(params, onStreamResult = null) {
     ' id=' + JSON.stringify(params?.id ?? null) +
     ' link=' + JSON.stringify(params?.link ?? null));
 
+  // ★ 持久計時診斷：分辨 15 秒延遲落在哪一段。
+  let _diagSnapshot = null;
+  const _perf = {
+    loadStart: Date.now(),
+    directTmdbMs: null,
+    batchSearchMs: null,
+    postProcessMs: null,
+    totalMs: null,
+    cacheHit: false,
+    resultCount: 0
+  };
+
   // ★ 持久診斷：Rex 真正詳細頁的 widget console 未必會寫入 player.log。
   //   把 loadResource 收到的原始 params 寫入 storage，讓使用者從真實詳情頁
   //   觸發後能讀回，確認 Rex 是否把 tmdb id 傳進插件。
@@ -19668,8 +19680,10 @@ async function loadResource(params, onStreamResult = null) {
       link: params?.link ?? null,
       seriesName: params?.seriesName ?? null,
       parsedTmdbId: _createdTmdbId,
+      perf: _perf,
       params: params || {}
     };
+    _diagSnapshot = _diag;
     Promise.resolve(Widget.storage.set(
       'ethanvod_last_params',
       JSON.stringify(_diag)
@@ -19700,8 +19714,11 @@ async function loadResource(params, onStreamResult = null) {
   const _directTmdbId = _extractDetailTmdbId(params, _metaId);
   if (_directTmdbId) {
     try {
+      const __t0 = Date.now();
       await _applyDirectTmdbAlias(targetInfo, _directTmdbId, type);
+      _perf.directTmdbMs = Date.now() - __t0;
     } catch (e) {
+      _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
       console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
     }
   }
@@ -20031,6 +20048,7 @@ async function loadResource(params, onStreamResult = null) {
           cachedResults = [];
         } else {
           console.log(`💾 缓存命中: ${usable.length}个结果`);
+          _perf.cacheHit = true;
 
           // ★★ 補 link：快取命中路徑完全繞過 cleanResourceForOutput
           //（下方直接 `return usable`），所以快取裡的物件是「寫入當下」
@@ -20247,7 +20265,9 @@ async function loadResource(params, onStreamResult = null) {
 
   // 設定頁已移除搜尋模式開關：一律批次搜尋（預設最快組合）。
   console.log('🔍 使用批量搜索模式');
+  const __batchT0 = Date.now();
   finalResults = await performBatchSearch(_searchParams);
+  _perf.batchSearchMs = Date.now() - __batchT0;
   
   if (type === 'tv' && targetEpisode) {
     const beforeFilter = finalResults.length;
@@ -20488,6 +20508,7 @@ async function loadResource(params, onStreamResult = null) {
     })();
   }
 
+  _perf.postProcessMs = (Date.now() - _perf.loadStart) - (_perf.directTmdbMs || 0) - (_perf.batchSearchMs || 0);
   const totalTime = Date.now() - startTime;
   console.log(`✅ 搜索完成! 总计: ${finalResults.length}个结果, 耗时: ${totalTime}ms`);
 
@@ -20537,8 +20558,18 @@ async function loadResource(params, onStreamResult = null) {
   //
   // ★ 但要注意：保留的 url 不能是 'agez:...' 假字串 —— 播放器拿到會出錯。
   //   所以改成指向 AGE 自己的詳情頁（該集的可觀看頁），至少是個可點的網址。
+  const __lazyT0 = Date.now();
   finalResults = await _resolveLazyTokens(finalResults);
-
+  const __postProcessMs = Date.now() - __lazyT0;
+  _perf.lazyResolveMs = __postProcessMs;
+  _perf.totalMs = Date.now() - _perf.loadStart;
+  _perf.resultCount = Array.isArray(finalResults) ? finalResults.length : 0;
+  try {
+    Promise.resolve(Widget.storage.set(
+      'ethanvod_last_perf',
+      JSON.stringify({ ..._diagSnapshot, perf: _perf })
+    )).catch(() => {});
+  } catch (_) {}
   return finalResults;
 }
 
