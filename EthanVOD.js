@@ -959,6 +959,33 @@ function _defer(fn, delayMs) {
  * 用 setTimeout（讓出事件迴圈），不會像 busy-loop 那樣餓死 I/O。
  * 回傳 { promise, cancel }，cancel 可在提早 resolve 時清掉計時器避免洩漏。
  */
+/**
+ * 安全版計時器：Forward 2.7 widget sandbox 沒有全域 setTimeout。
+ * 直接呼叫會丟 `Can't find variable: setTimeout`，讓整條 adapter 搜尋失敗。
+ * 沒有 timer 時「不偽造時間經過」，回傳永不觸發的 promise，讓底層
+ * Widget.http.get 自己收尾；這比丟出 ReferenceError 安全。
+ */
+function _timerPromise(ms, value) {
+  if (typeof setTimeout === 'function') {
+    try { return new Promise(resolve => setTimeout(() => resolve(value), Math.max(0, ms || 0))); }
+    catch (e) {}
+  }
+  return new Promise(() => {});
+}
+function _timerSet(fn, ms) {
+  if (typeof setTimeout === 'function') {
+    try { return setTimeout(fn, Math.max(0, ms || 0)); }
+    catch (e) {}
+  }
+  return null;
+}
+function _timerClear(timer) {
+  if (timer == null) return;
+  if (typeof clearTimeout === 'function') {
+    try { clearTimeout(timer); } catch (e) {}
+  }
+}
+
 function _timeoutSignal(ms) {
   let timer = null;
   let settled = false;
@@ -4874,7 +4901,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.7.0",
+  version: "2.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -9237,15 +9264,9 @@ async function _waitForTmdbArcStorage(cacheKey, base, type, season, maxWaitMs = 
 
     const readP = (typeof p.then === 'function') ? p : Promise.resolve(p);
 
-    let timer = null;
-    const timeoutP = new Promise((resolve) => {
-      const t = setTimeout(() => resolve('__timeout__'), maxWaitMs);
-      if (t && typeof t.unref === 'function') { try { t.unref(); } catch {} }
-      timer = t;
-    });
+    const timeoutP = _timerPromise(maxWaitMs, '__timeout__');
 
     const r = await Promise.race([readP, timeoutP]);
-    if (timer) { try { clearTimeout(timer); } catch {} }
     if (r === '__timeout__') return null;
 
     const data = _parseTmdbArcPayload(r, cacheKey);
@@ -14469,14 +14490,12 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
     //     （換成站方觀看頁 + 標記），使用者仍看得到這個來源。
     const _timeoutMs = opts.timeout || CONFIG.ADAPTERS?.REQUEST_TIMEOUT || 8000;
     let _timer = null;
-    const _timeoutP = new Promise((_res) => {
-      _timer = setTimeout(() => _res(null), _timeoutMs);
-    });
+    const _timeoutP = _timerPromise(_timeoutMs, null);
     const _resp = await Promise.race([
       Promise.resolve(fetcher(url, headers)).catch(() => null),
       _timeoutP,
     ]);
-    if (_timer) clearTimeout(_timer);
+    _timerClear(_timer);
 
     // 統一處理三種回傳：字串 / {data:物件} / {data:字串}
     let payload = _resp;
@@ -15284,7 +15303,7 @@ async function _agePlayUrls(site, vodId, nid) {
     let hedgeTimer = null;
     const nextIdx = i + 1;
     if (nextIdx < ordered.length) {
-      hedgeTimer = setTimeout(() => {
+      hedgeTimer = _timerSet(() => {
         if (hedgePromise) return;
         hedgePromise = (async () => {
           try { return await probe(ordered[nextIdx]); }
@@ -15306,14 +15325,14 @@ async function _agePlayUrls(site, vodId, nid) {
         // 這個源是好源 → 直接勝出
         if (r && !r._unverified && !r._isCipher) {
           winner = r;
-          try { clearTimeout(hedgeTimer); } catch (e) {}
+          _timerClear(hedgeTimer);
           break;
         }
       } else {
         r = await p;
       }
     } finally {
-      try { clearTimeout(hedgeTimer); } catch (e) {}
+      _timerClear(hedgeTimer);
     }
 
     results.push(r);
@@ -15332,7 +15351,7 @@ async function _agePlayUrls(site, vodId, nid) {
     try {
       const hr = await Promise.race([
         hedgePromise,
-        new Promise(res => setTimeout(() => res(null), 800)),
+        _timerPromise(800, null),
       ]);
       if (hr && !hr._unverified && !hr._isCipher) {
         winner = hr;
@@ -16071,7 +16090,7 @@ async function _adapterResolvePlay(token) {
   try {
     const list = await Promise.race([
       (site.playUrls || _adapterDefaultPlayUrls)(site, t.v, t.n),
-      new Promise(res => setTimeout(() => res([]), CONFIG.ADAPTERS?.RESOLVE_CHAIN_TIMEOUT ?? 4000)),
+      _timerPromise(CONFIG.ADAPTERS?.RESOLVE_CHAIN_TIMEOUT ?? 4000, []),
     ]);
     return Array.isArray(list) ? list : [];
   } catch (e) {
@@ -16386,7 +16405,7 @@ async function fetchWithSmartRetry(url, params, retries, siteTitle) {
       lastError = error;
       if (i < retries) {
         const delay = 1000 * Math.pow(2, i);
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await _timerPromise(delay, undefined);
       }
     }
   }
@@ -17410,7 +17429,7 @@ class SmartSearchExecutor {
           //   拖下水的那一站）。
           //   現在：金牌影視先回 → 它的結果已在 adapterSettled → 保住。
           //   AGE 若還沒回 → 這輪就沒有 AGE，但別的站不受影響。
-          new Promise(r => setTimeout(() => r(adapterSettled.slice()), hard)),
+          _timerPromise(hard, adapterSettled.slice()),
         ]).catch(() => adapterSettled.slice());
       }
 
@@ -17493,7 +17512,7 @@ class SmartSearchExecutor {
             if (this.inFlight.size > 0 && noNewSite && hopeless) {
               return resolve(drain());
             }
-            setTimeout(tick, 100);
+            _timerSet(tick, 100);
           };
           groupPromise.then(r => resolve(r), () => resolve(null));
           tick();
@@ -17531,7 +17550,7 @@ class SmartSearchExecutor {
       const hard = 4500;
       adapterResults = await Promise.race([
         this._adapterPromise,
-        new Promise(r => setTimeout(() => r([]), hard)),
+        _timerPromise(hard, []),
       ]).catch(() => []);
     }
 
@@ -17785,7 +17804,7 @@ class SmartSearchExecutor {
           }
 
           console.log(`⏱️ ${site.title} 请求失败，${delay}ms后重试 (${error.message})`);
-          await new Promise(resolve => setTimeout(resolve, delay));
+          await _timerPromise(delay, undefined);
         }
       }
     }
@@ -19893,7 +19912,7 @@ async function loadResource(params, onStreamResult = null) {
                 foundCount: usable.length
               });
               
-              await new Promise(resolve => setTimeout(resolve, 50));
+              await _defer(() => undefined, 50);
             }
             
             onStreamResult(usable, {
@@ -22800,7 +22819,7 @@ async function performBatchSearch(params) {
                 perSite(site),
                 // 單站上限 7000ms（與串流模式的 hard 一致）。
                 // AGE 實測需要 3~5.5 秒（解析服務最慢 3600ms）。
-                new Promise(res => setTimeout(() => res([]), 7000)),
+                _timerPromise(7000, []),
               ]);
               if (r && r.length) {
                 try { adapterResults.push(...r); } catch {}
