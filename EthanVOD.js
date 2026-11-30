@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 128,
+  WIDGET_VERSION: 129,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.2.0",
+  version: "3.3.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19218,7 +19218,15 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   if (targetInfo._aliasCandidates.length && allTitles.includes(baseName) && targetInfo._aliasCandidates.indexOf(baseName) < 0) {
     targetInfo._aliasCandidates.push(baseName);
   }
-  targetInfo._aliasOwnCandidates = [...allTitles];
+  // ★★ direct-ID 只保留安全、有用的候選：
+  //    ① 主別名（已用）
+  //    ② 原始片名（已被 wave 1 補搜）
+  //    其餘地區標題不再進行「次順位別名補搜」——實測《鐵甲奇俠》長尾由
+  //    jpyy adapter 的 12 筆模糊候選造成 2.5s 額外延遲，且會誤帶《鋼鐵巨人》。
+  targetInfo._aliasOwnCandidates = [];
+  targetInfo._aliasCandidates = [targetInfo._aliasSearchQuery, baseName]
+    .filter(Boolean)
+    .filter((v, i, arr) => arr.indexOf(v) === i);
   targetInfo._originalSearchQuery = baseName;
   targetInfo._altBaseNames = [baseName, ...allTitles];
   _tmdbRegionTitleScope = cacheKey;
@@ -19633,6 +19641,15 @@ async function loadResource(params, onStreamResult = null) {
     id: params.id ?? params.tmdbId ?? params.imdbId ?? ''
   };
   console.log('🔎 詳細頁傳入:', JSON.stringify(identity));
+  // ★ direct-ID 可見診斷：實機 log 要看到 params/id 的完整欄位，
+  //   才能判定 3–4 秒延遲係 TMDb、站方 cache miss，定係 ID 冇傳入插件。
+  console.log('[DIRECT-ID-diag] raw keys=' +
+    JSON.stringify(Object.keys(params || {})) +
+    ' tmdbId=' + JSON.stringify(params?.tmdbId ?? null) +
+    ' tmdb_id=' + JSON.stringify(params?.tmdb_id ?? null) +
+    ' id=' + JSON.stringify(params?.id ?? null) +
+    ' link=' + JSON.stringify(params?.link ?? null));
+
 
   // 印出 widget 版本與 _expectedSequel，方便確認實機跑的是哪一版。
   // 若你重匯入後沒看到這行 log，表示 Forward App 還在用舊 snapshot。
