@@ -4557,7 +4557,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 138,
+  WIDGET_VERSION: 139,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4954,7 +4954,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.7.0",
+  version: "3.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -20519,6 +20519,10 @@ async function loadResource(params, onStreamResult = null) {
 
   _perf.postProcessMs = (Date.now() - _perf.loadStart) - (_perf.directTmdbMs || 0) - (_perf.batchSearchMs || 0);
   const totalTime = Date.now() - startTime;
+  _perf.finalAssemblyMs = (Date.now() - _perf.loadStart)
+    - (_perf.directTmdbMs || 0)
+    - (_perf.batchSearchMs || 0)
+    - (_perf.postProcessMs || 0);
   console.log(`✅ 搜索完成! 总计: ${finalResults.length}个结果, 耗时: ${totalTime}ms`);
 
   if (onStreamResult) {
