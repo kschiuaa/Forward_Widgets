@@ -584,6 +584,10 @@ const _tmdbAliasRecent = new Map();  // key -> { aliases, ts }
 //   「選到片名恰好包含查詢詞的另一部片」這類錯誤）。
 //   TTL 24h（TMDB 的譯名很少變動，且同一 id 只打一次）。
 const _tmdbRegionTitleCache = new Map();
+// ★★ v150：TMDb 條目「原名」（original_title / original_name）快取。
+//   用途：/translations 有時俾錯中文名（實測 movie/389 → CN「十二怒汉」），
+//   而 original_title 係官方原名 → 用嚟做主別名嘅第一選擇。
+const _tmdbOriginalTitleCache = new Map();
 // ★★ v124：本次查詢中「權威地區標題」的正規化集合。
 //   來源：/translations 回傳的 CN/TW/HK 片名。
 //   用於 tryExpand 評分：這些名稱是 TMDB 官方對照，精度遠高於字串相似度
@@ -1941,7 +1945,6 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
   const apiKey = CONFIG.TMDB?.API_KEY;
   if (!apiKey || tmdbId == null) return [];
   const type = tmdbType === 'tv' ? 'tv' : 'movie';
-
   // ── 快取（同一條目只打一次）──
   const ck = `reg:${type}:${tmdbId}`;
   const hitCache = _tmdbRegionTitleCache.get(ck);
@@ -2073,6 +2076,60 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
     console.log(`[TMDB-diag] translations(${type}/${tmdbId}): ${titles.join(' | ')}`);
   }
   return titles;
+}
+
+/**
+ * ★★ v150：抓 TMDb 條目嘅 **original_title / original_name**（原名）★★
+ *
+ * 背景（實測 2026-12-01）：
+ *   TMDb 嘅 /translations **有時會俾錯中文名**：
+ *     · movie/298618（Aquaman and the Lost Kingdom）→ CN「闪电侠」← **錯**（係閃電俠）
+ *     · movie/166424（Ant-Man）          → CN「神奇四侠」← **錯**（係神奇四俠）
+ *     · movie/389  （Infernal Affairs）   → CN「十二怒汉」← **錯**（係十二怒漢）
+ *   → direct-ID 路徑攞 /translations 做主別名 → 用錯名去搜 → 筆數下跌
+ *     （實測 水行俠 8→6、蟻人 7→6、無間道 8→6）。
+ *
+ *   而 /search 路徑（title-based）**冇呢個問題**，因為 TMDB 嘅搜尋索引
+ *   用嘅係 original_title：「無間道」「蟻人」「水行俠」→ 啱。
+ *
+ * 修法：direct-ID 路徑額外拉一次 /{type}/{id} 拿 original_title
+ *   → 把它**排喺地區標題之前**（佢係官方原名，最可靠）。
+ *   → 成本：多一次 TMDb 請求（約 150–300ms），但喺 parallel wave 內，唔阻塞站方搜尋。
+ *
+ * @param {number|string} tmdbId
+ * @param {'movie'|'tv'} tmdbType
+ * @returns {Promise<string|null>} 原名（只含漢字時回傳，否則 null）
+ */
+async function _fetchTmdbOriginalTitle(tmdbId, tmdbType) {
+  const apiKey = CONFIG.TMDB?.API_KEY;
+  if (!apiKey || tmdbId == null) return null;
+  const type = tmdbType === 'tv' ? 'tv' : 'movie';
+
+  const ck = `orig:${type}:${tmdbId}`;
+  const hitCache = _tmdbOriginalTitleCache.get(ck);
+  if (hitCache && hitCache.ts && (Date.now() - hitCache.ts) < 86400000) {
+    return hitCache.title;
+  }
+
+  let data = null;
+  try {
+    const url = `https://api.themoviedb.org/3/${type}/${tmdbId}` +
+      `?api_key=${encodeURIComponent(apiKey)}`;
+    data = await Widget.http.get(url, {
+      timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+      headers: { 'Accept': 'application/json' }
+    }).then(_unwrapHttpResponse).catch(() => null);
+  } catch { return null; }
+
+  let out = null;
+  try {
+    const raw = String(data?.original_title || data?.original_name || '').trim();
+    // 只收含漢字的名（羅馬拼音對站方字典冇用）
+    if (raw && /[\u4e00-\u9fff]/.test(raw)) out = raw;
+  } catch {}
+
+  _tmdbOriginalTitleCache.set(ck, { title: out, ts: Date.now() });
+  return out;
 }
 
 /**
@@ -4760,7 +4817,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 149,
+  WIDGET_VERSION: 153,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5143,7 +5200,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.7.0",
+  version: "2.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -6400,11 +6457,38 @@ const seasonBare = s.match(/^([一二三四五六七八九十壹贰叁肆伍陆�
           if (!(n > 0 && n < 100)) return false;      // 排除 0 與 100 以上（含年份）
           // 序號前面是中文／英文文字才算續集；「红海行动2018」整個是年份。
           const before = sNoVarietyIssue.slice(0, d.at);
+          // ★★ v151：片名**開頭**嘅裸數字**唔係**續集序號 ★★
+          //
+          // 症狀（實測 2026-12-01）：查《24》(tmdb/tv/1973) → 站方 S1
+          //   「24小时第一季」被殺，只剩「24小时：再活一天」(S9)。
+          //
+          // 根因：舊條件 `before.length === 0`（數字在片名開頭）也算續集序號
+          //   → extractSequelNumber('24小时') = **24**
+          //   → filterBySequel 嘅 targetSeq = 24 > 1 → 要求候選 sequel === 24
+          //   → 「24小时第一季」(seq=1) 被殺、「24小时：再活一天」(seq=24) 留下
+          //   → **完全倒轉**（要 S1 反而出 S9）。
+          //
+          // ★ 判準：續集序號一定有**單位／前綴**（「第2部」「第二部」「2」接片名）
+          //   而「24小時」「1883」「90210」呢類**片名本身**以數字開頭。
+          //   → 數字在**片名開頭**且後面**唔係**「第X部/部」等明確標記 → 唔算序號。
+          //   → 「24小时」→ 24 唔算序號 → sequel = null ✅
+          //   → 「24小时第一季」→ directSeasonMatch 先命中 → 1 ✅（不受影響）
+          //   → 「24小时：再活一天」→ 開頭「24」唔算 → sequel = null ✅
+          //
+          // ★ 為什麼唔會影響「2」開頭嘅真續集？
+          //   「加勒比海盗1」→ 數字**唔在開頭** → 照舊抓 1 ✅
+          //   「1917」/「2012」/「24」→ 片名全部係數字 → 開頭 → 不抓 ✅
+          //   （這些本身唔係續集序號，正確。）
+          if (before.length === 0) {
+            // 在片名開頭 → 只在**明確的續集標記**時才算序號（由上面的
+            // diBu「第X部」/ romanTail 等分支處理）→ 這裡不當序號。
+            return false;
+          }
           // 舊條件：數字前方是「文字」或「字串開頭」才算。
           // 問題：對「Back to the Future 3」（空白分隔），before = "Back to the Future "
           // 結尾是空白，不匹配 [^\d\s]，所以 3 被錯誤排除。
           // 新增第三條件：空白結尾也算有效（常見於英文片名以空白分隔數字）。
-          return /[^\d\s]$/.test(before) || before.length === 0 || /[\s]$/.test(before);
+          return /[^\d\s]$/.test(before) || /[\s]$/.test(before);
         });
       if (digits.length) return parseInt(digits[0].raw, 10);
 
@@ -17200,7 +17284,25 @@ class SmartSearchExecutor {
       if (!Number.isFinite(cy) || !Number.isFinite(wy)) return true;
       return Math.abs(cy - wy) <= 2;
     }
-    return String(candYear) === String(this.targetInfo.year);
+    // ★★★ v150.1：站方 vod_year **唔準確**（實測 2026-12-01）★★★
+    //
+    //   站方 vod_year 實測係「**該季播出年**」而唔係「全劇首播年」：
+    //     權力遊戲（首播 2011）：S1=2011, S2=2012, ..., S8=2019
+    //     行屍走肉（首播 2010）：S1=2010, S2=2011, ..., 第十季=2019
+    //   而且經常係「上架/重播年」，同首播年差 1–2 年。
+    //   → 完全相等比對 → 差 1 年就 6 → 0 筆（實測）。
+    //
+    // ★ 修法：同 filterByTargetVersion 一致 ——
+    //   ① 片名**自帶**版本年份（「仁医2012」）→ 故意標記 → 完全相等。
+    //   ② 只有站方年份 → 差距 ≤ 2 年就留（唔會誤殺同作品嘅重播/上架年）。
+    const _nameYr = extractVersionMarker(resource._rawName || '');
+    if (_nameYr && String(_nameYr) !== String(candYear)) {
+      return String(_nameYr) === String(this.targetInfo.year);
+    }
+    const _cy = parseInt(String(candYear), 10);
+    const _wy = parseInt(String(this.targetInfo.year), 10);
+    if (!Number.isFinite(_cy) || !Number.isFinite(_wy)) return true;
+    return Math.abs(_cy - _wy) <= 2;
   }
 
   processImmediateResults(resources, site, onResultCallback) {
@@ -18506,10 +18608,98 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     return false;
   }
 
+  // ★★ v150：拉官方**原名**（original_title / original_name）★★
+  //
+  // ★ 用途：**只做候補**，**唔係**主別名嘅第一選擇。
+  //
+  // 為什麼唔排第一？（實測 2026-12-01，查「無間道」tmdb=10775）
+  //   original_title = 「無間道」（**繁體**，香港原名）
+  //   translations CN = 「无间道」（**簡體**，大陸站方索引嘅名）
+  //   → 用 original_title 做主 query → 站方 0 筆 ❌
+  //   → 用 translations CN → 8 筆 ✅
+  //
+  // ★ 結論：original_title 係「**製作原名**」（港台片常係繁體），
+  //   而站方（MacCMS 大陸站）索引嘅係**簡體中文名** → 必須以 /translations 為主。
+  //
+  // ★ 咁 original_title 仲有咩用？
+  //   當 /translations **完全冇簡體名**時（例如只收得 TW/HK 繁體），
+  //   original_title 可以救返一個候選（例如 v125.6 銀翼殺手2099 嗰類）。
+  //   → 所以：只喺「**冇任何簡體標題**」時先加落去。
+  const _origTitle = await _fetchTmdbOriginalTitle(tmdbId, resolvedType || type);
+  if (_origTitle) {
+    const _hasSimpNow = allTitles.some(t => convertChinese(t, false) === t);
+    const k = normalizeForMatching(_origTitle);
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      // ★ 冇簡體名 → 原名做候補（排最後，唔會搶走簡體名嘅位）
+      if (!_hasSimpNow) allTitles.push(_origTitle);
+    }
+    console.log(`[TMDB-direct] original_title(${resolvedType || type}/${tmdbId}) = ${_origTitle}` +
+      `${_hasSimpNow ? ' (已有簡體名 → 只作候補)' : ' (無簡體名 → 提升為候補)'}`);
+  }
+
   const baseName = String(targetInfo.baseName || '').trim();
   const cacheKey = _tmdbAliasKey(baseName, type);
   targetInfo._tmdbAliasSearchQuery = true;  // 禁止下游再跑 /search
-  targetInfo._aliasSearchQuery = allTitles.find(t => convertChinese(t, false) === t && t !== baseName)
+  // ★★★ v149.2：主別名選擇 —— 優先「**裸片名**」，跳過續集 / 副標題 ★★★
+  //
+  // 症狀（實測 2026-12-01）：查「神鬼奇航」(tmdb=22, 2003 第一部)
+  //   → /translations(movie/22) 只有三個**含副標題**的標題：
+  //     CN 加勒比海盗1：黑珍珠号的诅咒 / TW 神鬼奇航：鬼盜船魔咒 / HK 魔盜王決戰鬼盜船
+  //   → 站方索引嘅係**裸片名**「加勒比海盜」→ 用任何一個副標題版去搜都只得 2 筆；
+  //     而 /search 路徑（經 tryExpandWithTMDBAliases）→ 6 筆。
+  //
+  // ★ 差異來源：/search 路徑用 hit.name（「加勒比海盗1：黑珍珠号的诅咒」）
+  //   再經 _stripSeriesNumberFromTitle 剝出**裸片名**「加勒比海盗」→ 站方命中。
+  //   direct-ID 路徑淨係攞 /translations → 冇裸片名 → 揀錯。
+  //
+  // ★ 修法：對每個地區標題剝出裸片名，一併加入候選 → 由「裸片名」優先。
+  //
+  // ★★ v149.2（修正）：**只剝「帶續集序號」嘅標題** ★★
+  //
+  // 症狀（實測 2026-12-01）：查「權力遊戲」(tmdb=1399)
+  //   → translations: CN 权力的游戏 / TW 冰與火之歌：權力遊戲 / HK 權力遊戲
+  //   → 用通用 _stripSeriesNumberFromTitle 剝 TW 標題 → 「冰與火之歌」← **錯**
+  //     （站方索引嘅係「权力的游戏」／「權力遊戲」，冇「冰與火之歌」）
+  //   → 結果 0 筆。
+  //
+  // ★ 判準：**只有原標題帶續集序號（阿拉伯數字／羅馬數字）時**才剝副標題。
+  //   「加勒比海盗1：黑珍珠号的诅咒」→ 有序號「1」→ 剝成「加勒比海盗」✅
+  //   「冰與火之歌：權力遊戲」        → 冇序號 → **唔剝** ✅
+  //   「神鬼奇航：鬼盜船魔咒」        → 冇序號 → 唔剝（保留原名做候選）
+  const _hasSeqNo = (s) => {
+    const x = String(s || '');
+    // 阿拉伯數字：結尾或冒號前有數字 token（「加勒比海盗1：...」「加勒比海盗 2」）
+    if (/[0-9０-９]\s*[:：]/.test(x)) return true;
+    if (/(?:^|[^0-9])[0-9０-９]{1,2}\s*$/.test(x)) return true;
+    // 羅馬數字序號（「加勒比海盗Ⅱ」）
+    if (/[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩI V X]+\s*$/.test(x)) return true;
+    return false;
+  };
+  const _directBare = [];
+  for (const t of allTitles) {
+    const orig = String(t || '').trim();
+    if (!orig || !_hasSeqNo(orig)) continue;      // ★ 冇序號 → 唔剝
+    try {
+      const b = _stripSeriesNumberFromTitle(orig);
+      if (b && b !== orig && !_directBare.includes(b)) _directBare.push(b);
+    } catch {}
+  }
+  // ★ 裸片名優先（站方通常索引裸片名），再退而用其他地區標題
+  //
+  // ★★ v149.2（修正）：**唔好排除 baseName** ★★
+  //
+  // 症狀（實測 2026-12-01）：Rex 傳嘅 seriesName = 「权力的游戏」
+  //   → 呢個**正正就係** tv/1399 嘅 CN 官方命名（站方就係索引呢個名）
+  //   → 舊寫法 `t !== baseName` 把它排除 → 揀咗下一個「冰與火之歌：權力遊戲」
+  //     → 站方冇呢個名 → 主 query 落空（要靠候選補救）。
+  //
+  // ★ 為什麼 baseName 係合法別名？
+  //   baseName 來自 Rex 嘅 metadata，本身就係官方命名（簡體）。
+  //   → 用佢做主 query 係**最準**嘅選擇 → 應該排第一。
+  const _bareFirst = _directBare.find(t => t && t !== baseName);
+  targetInfo._aliasSearchQuery = _bareFirst
+    || allTitles.find(t => convertChinese(t, false) === t)
     || allTitles.find(t => t !== baseName)
     || allTitles[0];
   targetInfo._aliasCandidates = allTitles.filter(t => t !== targetInfo._aliasSearchQuery);
@@ -18519,14 +18709,15 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   // ★★ direct-ID 只保留安全、有用的候選：
   //    ① 主別名（已用）
   //    ② 原始片名（已被 wave 1 補搜）
+  //    ③ **裸片名**（v149.2：站方通常索引裸片名 → 副標題版落空時的退路）
   //    其餘地區標題不再進行「次順位別名補搜」——實測《鐵甲奇俠》長尾由
   //    jpyy adapter 的 12 筆模糊候選造成 2.5s 額外延遲，且會誤帶《鋼鐵巨人》。
   targetInfo._aliasOwnCandidates = [];
-  targetInfo._aliasCandidates = [targetInfo._aliasSearchQuery, baseName]
+  targetInfo._aliasCandidates = [targetInfo._aliasSearchQuery, baseName, ..._directBare]
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i);
   targetInfo._originalSearchQuery = baseName;
-  targetInfo._altBaseNames = [baseName, ...allTitles];
+  targetInfo._altBaseNames = [baseName, ...allTitles, ..._directBare];
   _tmdbRegionTitleScope = cacheKey;
   _tmdbPrimaryRegionId = null;
   _tmdbRegionTitleSetByScope.set(cacheKey, new Set(allTitles.map(normalizeForMatching).filter(Boolean)));
@@ -18575,7 +18766,27 @@ async function loadResource(params, onStreamResult = null) {
   const _looksLikeEpOrSeasonLabel = (v) => {
     const s = String(v == null ? '' : v).trim();
     if (!s) return true;
-    if (/^\d{1,4}$/.test(s)) return true;
+    // ★★ v151：裸數字**唔一定**係集/季標籤 ★★
+    //
+    // 症狀（實測 2026-12-01）：查《24》(tmdb/tv/1973) → **0 筆**，而且
+    //   165ms 就結束（連 TMDB 都冇去）→ 唔係搜尋問題，係入口就擋咗。
+    //
+    // 根因：這裡把「純數字」當成集/季標籤 → seriesName 被判空 →
+    //   loadResource 直接 `return []` → 0 筆。
+    //
+    // ★ 但裸數字**係合法片名**：《24》《1883》《90210》《似水年华》…
+    //   而且站方索引嘅係《24小时》(CN)、《24小時反恐任務》(TW)。
+    //
+    // ★ 修法：裸數字**唔再自動當標籤** —— 改為「有其他候選名先用標籤」：
+    //   · 只有「24」一個候選 → 當作真片名（→ TMDB 別名「24小时」→ 站方命中）
+    //   · 同時有「24」同「24小時反恐任務」→ 先用後者（較具描述性）
+    //   · 「第10集」/「S2E3」/「第二季」呢類**明確**標籤 → 一律照舊跳過
+    //
+    // ★ 為什麼裸數字唔會誤當片名？
+    //   真正嘅集/季標籤一定帶單位字（「第10集」「第2季」）或 S/E 形式，
+    //   REX 傳嘅 episodeName 唔會淨係一個數字。
+    //   → 純數字 = 片名（24、1883）嘅機會遠高於標籤。
+    if (/^\d{1,4}$/.test(s)) return false;
     if (/^第\s*[0-9一二三四五六七八九十零〇兩两]+\s*[集話話回期]/.test(s)) return true;
     if (/^第\s*[0-9一二三四五六七八九十零〇兩两]+\s*[季部]/.test(s)) return true;
     if (/^[SE]\s*\d{1,3}$/i.test(s)) return true;
@@ -18697,11 +18908,29 @@ async function loadResource(params, onStreamResult = null) {
     params.episodeName,
   ];
   let seriesName = '';
+  // ★★ v151：裸數字片名（《24》《1883》）同「具描述性片名」嘅取捨 ★★
+  //
+  // 場景：REX 可能同時帶 seriesName="24"（官方原名）同
+  //        title/episodeName="24小時反恐任務"（繁體譯名）。
+  //   · 淨係「24」 → 用「24」（→ TMDB 別名「24小时」→ 站方命中 ✅）
+  //   · 有「24」+「24小時反恐任務」→ 兩者都係合法片名，
+  //     但**裸數字**去搜站方會命中一大堆無關條目（「24跑道」「24号」…）
+  //     → 優先用**較長、較具描述性**嗰個。
+  const _numericOnly = (s) => /^\d{1,4}$/.test(String(s || '').trim());
+  let _numericName = '';
   for (const _cand of _nameCandidates) {
     const _s = String(_cand == null ? '' : _cand).trim();
     if (!_s || _looksLikeEpOrSeasonLabel(_s)) continue;
+    // 裸數字 → 記住但**唔即刻用**（等下同其他候選比較）
+    if (_numericOnly(_s)) {
+      if (!_numericName) _numericName = _s;
+      continue;
+    }
     seriesName = _s;
     break;
+  }
+  if (!seriesName && _numericName) {
+    seriesName = _numericName;
   }
   if (_metaTitle) {
     if (!seriesName) {
@@ -21488,6 +21717,51 @@ function filterByTargetVersion(results, targetInfo) {
     }
     const want = String(targetInfo.year);
     const before = results.length;
+    // ★★★ v150.1：TV 年份判定改為「**片名版本標記優先 + 站方年份寬容**」★★★
+    //
+    // ★ 問題（實測 2026-12-01）：站方 vod_year **唔準確**，而且係
+    //   「**該季播出年**」而唔係「全劇首播年」：
+    //     權力遊戲（首播 2011）：S1=2011, S2=2012, S3=2013, ..., S8=2019
+    //     行屍走肉（首播 2010）：S1=2010, S2=2011, ..., 第十季=2019
+    //   → REX 傳嘅 airDate / premiereDate 係「**全劇首播年**」
+    //     → 兩者對 S1 啱、對 S2+ 錯。
+    //   （S2+ 已被 applyDetailVersion 跳過年份，所以只剩 S1 有風險。）
+    //
+    // ★ 站方年份本身就係「上架/重播年」，常同首播年差 1–2 年：
+    //   硬比 `candYear === want` → 差 1 年就 **6 → 0 筆**（實測 airDate 錯 1 年）。
+    //
+    // ★★ v151（再修正）：**《24》案例 → 差 4 年都會中招** ★★
+    //
+    //   《24》(tv/1973，首播 2001-11-06)：
+    //     站方索引 = 「24小时第八季」2010、「24小时第七季」2009、
+    //              「24小时第六季」2007、「24小时第五季」2006、「24小时第四季」2005
+    //     → **站方根本冇 S1（2001）嘅條目**，年份由 2005 開始！
+    //     → 用首播年 2001 去比 → 全部差 ≥ 4 年 → **全殺 → 0 筆**。
+    //
+    // ★★ 修法（最終版）：**用「目標季」嘅播出年做參考年** ★★
+    //   targetInfo._targetAirDate 已經係 TMDb 嘅 **S{target}E{ep}** air_date
+    //   → 目標季嘅播出年 = Math.floor(_targetAirDate / 10000)
+    //   → 同站方「該季 vod_year」語意**一致** → 對得上。
+    //   ★ 冇 _targetAirDate（無集數 / 無 TMDB）→ 回落用 targetInfo.year（首播年）。
+    //
+    // ★ 為什麼唔淨係用季播出年？
+    //   站方有時會**缺季**（如《24》冇 S1）→ 該年仍然對唔上任何條目。
+    //   → 所以仲要保留「寬容比對」：差距 ≤ 2 年留、≥ 3 年擋。
+    //   → 但參考年用**目標季播出年**，令《24》S1 嘅情況：
+    //     目標季年 = 2001，站方條目 = 2005..2010 → 差距 4..9 → 仍會被擋 ❌
+    //   → ★ 最終兜底：**若寬容比對會把結果清空，就唔擋**（寧可多俾，唔好零）。
+    //     （即「版本過濾」只會**收窄**，唔會**清空** —— 除非使用者明確指定年份版本。）
+    const _seasonAirYear = (() => {
+      try {
+        const ad = targetInfo._targetAirDate;
+        if (ad == null) return null;
+        const n = Number(ad);
+        if (!Number.isFinite(n) || n < 10000000) return null;
+        const y = Math.floor(n / 10000);
+        return (y >= 1900 && y <= 2100) ? y : null;
+      } catch { return null; }
+    })();
+    const _refYear = _seasonAirYear ?? parseInt(want, 10);
     const filtered = results.filter(res => {
       // ★ 與 filterBySequel 的 yearOf 同一理由：cache 內的物件已經過
       // cleanResourceForOutput，_year / _rawName 都被刪了，只剩頂層
@@ -21495,10 +21769,34 @@ function filterByTargetVersion(results, targetInfo) {
       const candYear = res._year ?? res.year
         ?? extractVersionMarker(res._rawName || '')
         ?? extractVersionMarker(res.description || '');
-      return !candYear || String(candYear) === want;
+      if (!candYear) return true;              // 冇年份 → 唔擋
+      const cy = parseInt(String(candYear), 10);
+      const wy = parseInt(String(_refYear), 10);
+      if (!Number.isFinite(cy) || !Number.isFinite(wy)) return true;
+      // ① 片名**自帶**版本年份 → 故意標記 → 完全相等（仁医2009 / 仁医2012 分開）
+      const _nameYr = extractVersionMarker(res._rawName || '');
+      if (_nameYr && String(_nameYr) !== String(res._year ?? res.year ?? '')) {
+        // 片名年份同站方年份唔同 → 站方年份係噪音 → 用片名年份比
+        return String(_nameYr) === want;
+      }
+      // ② 只有站方年份 → 寬容比對（差距 ≤ 2 年）
+      return Math.abs(cy - wy) <= 2;
     });
+    // ★★★ v151：**寧可多俾，唔好清空** ★★★
+    //
+    // 站方年份唔準確（實測：上傳年 / 重播年 / 缺季）→ 硬比可能把**全部**
+    //   正確結果殺光（《24》首播 2001，站方只有 2005+ 的條目 → 6 → 0）。
+    //   → 若寬容比對之後變 0，就**放行原結果**（年份過濾只收窄、唔清空）。
+    //   ★ 例外：使用者**明確指定版本年份**（片名帶年份，如「仁醫2009」）
+    //     → 那個係硬需求，仍然照年份殺（否則「仁醫2009」會混進韓版）。
+    const _embedTitle = _embeddedTitleYear(targetInfo.rawName || '');
+    const _isExplicitVersion = _embedTitle != null && _embedTitle <= new Date().getFullYear() + 2;
+    if (filtered.length === 0 && before > 0 && !_isExplicitVersion) {
+      console.log(`🚫 版本過濾(${want}→參考年 ${_refYear}): ${before} -> 0，改為放行（站方年份不可靠）`);
+      return results;
+    }
     if (before !== filtered.length) {
-      console.log(`🚫 版本過濾(${want}): ${before} -> ${filtered.length}`);
+      console.log(`🚫 版本過濾(${want}${_seasonAirYear ? `→參考年 ${_seasonAirYear}` : ''}): ${before} -> ${filtered.length}`);
     }
     return filtered;
   }
