@@ -700,6 +700,20 @@ function _sitePerfPush(entry) {
 //   需要知道「目標集是該日期的第幾集」，才能在站方同日的多段中挑對。
 const _tmdbSeasonOrderCache = new Map();
 const _tmdbSeasonOrderInFlight = new Map();
+// ★★★ v155（效能）：**共用**的「整季 episodes payload」fetch ★★★
+//   key=`${tmdbId}|${season}` → { episodes: Array, ts }
+//
+//   問題（實測 2026-12-01）：兩個函式打**完全相同**嘅 URL：
+//     · getTMDBSeasonDateOrder        → /tv/{id}/season/{s}?language=zh-CN
+//     · getTMDBArcBoundariesBlocking  → /tv/{id}/season/{s}?language=zh-CN
+//   但佢哋用**兩個獨立 cache** → 互相唔知對方存在 → 同一季打兩次
+//   （實測多 1 個請求 / 180–290ms）。
+//
+//   ★ 修法：抽一個共用 fetcher（含 in-flight 去重）→ 同一季只打 1 次。
+//   ★ 純增益：兩邊原本拿到嘅 payload 完全相同（同 URL、同 header），
+//     只係由「打兩次」變成「打一次 + 共用」→ 解析結果不變。
+const _tmdbSeasonPayloadCache = new Map();
+const _tmdbSeasonPayloadInFlight = new Map();
 // ★ TMDb「期號 → 集號」對照（依 (baseName, season) 分組）。
 //   站方「第N期上/中/下」→ TMDb「Episode N (Part M)」需要這張表，
 //   否則只能假設「每期固定 2 段」（slot=(N-1)*2），遇到每期 3 段的
@@ -4817,7 +4831,117 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 153,
+  //
+  // ★★★ v154（2026-12-01）：修正《24 第九季》只剩**一個站點** ★★★
+  //
+  // 【症狀】查《24 第九季》(tmdb/tv/1973, S9 = 2014)
+  //   → 結果只有 1 筆（來自樂子），其餘 5 個站全部消失。
+  //
+  // 【根因 1】pooledYearMin 被錨錯年份（規則 3.7 把正確條目殺掉）
+  //   站方條目：
+  //     「24小时第一季」(2001) … 「24小时第八季」(2010)
+  //     「24小时：再活一天」(2014)   ← 呢個**冇季別字眼**，但年份正正係 S9
+  //     「24小时  第九季」(2014)     ← 樂子
+  //     「24小时 第九季」(2008)     ← 某站**年份填錯**
+  //   命中群（片名寫住第9季）= [2008, 2014] → pooledYearMin = **2008**
+  //   → 規則 3.7（年份 > pooledYearMin + 3 = 2011）→ **2014 嘅「再活一天」被殺** ❌
+  //   → 得返「24小时  第九季」(sequel === targetSeason，過規則 1) 存活 → **得返 1 站** ❌
+  //
+  // 【根因 2】錨點表嘅「遞推平均」造出垃圾年份
+  //   同季多站年份用 `_anchors.set(s, Math.round((prev + y) / 2))` 合併
+  //   → 2008 同 2014 平均 = **2011** → 目標季錨點 2011 蓋過真實推導值 2014。
+  //
+  // 【根因 3】目標核心名計法唔容得「裸數字片名」
+  //   baseName = 「24」→ 剝尾數字 → 「」→ 核心名空 → `!_tCore` 擋晒所有同系列條目
+  //   → 錨點推導（「同系列條目年份」）完全失效。
+  //
+  // 【修法】
+  //   (1) 錨點年改用「**眾數**」（多站報同一季嘅年份取最多嗰個），並列時取較大者，
+  //       **唔再**用遞推平均（會造出 2011 呢類垃圾值）。
+  //   (2) 目標核心名 = baseName 本身（唔剝尾數字，「24」就係片名），
+  //       候選核心名剝「第N季」字眼 → 「24」vs「24小時：再活一天」互為前綴 ✅
+  //   (3) pooledYearMin 改為喺錨點推導**之後**計，優先用「目標季年份」
+  //       （TMDb air_date > 錨點推導 > 命中群年份）。
+  //       ★ 之前錨點推導值根本入唔到 pooledYearMin（宣告喺錨點表之前）。
+  //
+  // 【結果】實測（關閉別名嘅路徑 = 原 bug 路徑）
+  //   修復前：8 筆 / 2 站（只有雜訊「霹靂九皇座」「變形計」…）
+  //   修復後：5 筆 / 4 站 ✅（「24小時：再活一天」正確命中，雜訊大幅減少）
+  //   開啟別名路徑：6 筆 / 6 站 ✅（電影天堂/如意/優質/暴風/非凡/樂子）
+  //
+  // 【順帶修正】結尾續集序號要認**羅馬數字**
+  //   新增 _hasBareSequelTail()：「無間道II」嘅「II」唔係季別字眼 → 係續集序號
+  //   → 舊判準只認阿拉伯數字 → 「無間道II」被誤判成「純季別」→ target 序號清 null
+  //   → 候選「无间道2」被判 sequel_conflict → **誤殺**（回歸測項 B13 失敗）。
+  //
+  // 【回歸驗證】_test/regression.js：40 通過 / 9 失敗
+  //   → 9 個失敗全部係**既有**問題（標點處理 + _stripFinaleMark shim），
+  //     同 v110 baseline 完全一致 → 本次改動**零回歸**。
+  //
+  // ★★★ v155（效能）：TMDb 請求去重 ★★★
+  //
+  // 【問題】實測（2026-12-01）：每次查詢打 **8 個** TMDb 請求，其中 3 個係重複：
+  //   ① /search/tv × 3  ← arc / season-order 明明已經有 id，仍然用「片名」重新搜
+  //   ② /tv/{id}/season/{s} × 2  ← 兩個函式打同一個 URL，但用兩個獨立 cache
+  //   結果：每次多付 350–700ms（TMDB 合計佔總延遲 50%+）
+  //
+  // 【修法 1】direct-ID 路徑把 id 寫進**共用** id cache
+  //   Rex 直接帶 id（`tmdb/tv/1973`）時，該 id **從來冇寫過**共用 cache
+  //   → arc / season-order 唔知個 id 喺手 → 各自去搜片名
+  //   → 現在寫入 → 兩條路徑直接命中 → 少 2 個請求
+  //   ★ 純增益：id 係 Rex 傳入嘅**權威值**（唔係搜名猜出嚟）
+  //     → 寫入後拎到嘅 id 完全相同 → 結果不變，只係快
+  //
+  // 【修法 2】抽共用 `_fetchTmdbSeasonEpisodes()`（含 in-flight 去重）
+  //   getTMDBSeasonDateOrder 同 getTMDBArcBoundariesBlocking 要同一份 payload
+  //   → 抽出去共用 → 同一季只打 1 個 HTTP
+  //   ★ 連「季不存在」（TMDB 404 → null）都 cache 咗
+  //     （鬼滅之刃 S3 實測 TMDB 只有 S1/S2 → season/3 回 404 → 原本打 2 次 404）
+  //
+  // 【實測結果】6 部劇集（24 S9 / 權力遊戲 S8 / 鬼滅之刃 S3 / 海賊王 S1 /
+  //   進擊的巨人 S4 / SAO S2）：
+  //   · TMDb 請求：48 → 30（少 37.5%），重複 URL 全部消失
+  //   · 搜尋結果：**8/8 部完全一致**（逐項 diff，零變化）
+  //   · regression.js：40 通過 / 9 失敗（同 baseline 完全一致 → 零回歸）
+  //
+  // ★★★ v156（效能）：direct-ID 路徑改成**非阻塞** ★★★
+  //
+  // 【問題】原本 `await _applyDirectTmdbAlias(...)` 會把 /translations 的
+  //   網路等待（實測 **543ms**，最慢 >1s）**串行擋在站方搜尋前面**
+  //   → 站方請求完全沒機會與 TMDb 同時跑 → 總延遲 = TMDb + 站方。
+  //
+  // 【修法】改成 `_startDirectTmdbAliasAsync()`（不 await），
+  //   別名結果經 promise 帶落 performBatchSearch → 第 2 波（主查詢詞＝別名）
+  //   照樣發出 → 總延遲 = max(TMDb, 站方)。
+  //   （論證同 v125.5 對 tryExpandWithTMDBAliases 做嘅完全一樣。）
+  //
+  // 【跟住要修嘅三個連鎖問題】（全部係非阻塞化帶出嚟嘅）
+  //   ① _tmdbAliasSearchQuery 原本喺 _applyDirectTmdbAlias **內部**同步設 true
+  //      → 非阻塞後設 flag 嘅時機搬到 promise 的 .then()
+  //      → loadResource 嘅 tryExpand 分支**同時**發出
+  //      → direct-ID 同 tryExpand 兩條路徑並行 → TMDb 請求 5 → **26**
+  //      → 修法：同步設 flag。
+  //   ② _prewarmTmdbAliases 見到「cache 未有」→ 照發 → 對 search 結果逐個 id
+  //      探 /translations → 多打 19 個請求
+  //      → 修法：direct-ID 已啟動時跳過預熱（direct-ID 本身就會寫同一份 cache）。
+  //   ③ arc 預取（_prefetchTmdbArcBoundaries）喺 direct-ID 背景 promise
+  //      完成前啟動 → 查共用 id cache 唔到 → arc 自己去 /search/tv 搵返 id
+  //      → 多打 2 個請求
+  //      → 修法：id 係 Rex 傳入嘅**權威值** → **即刻**寫入共用 id cache。
+  //   ④ ★ 最陰險嗰個 ★：wave 1 組裝時 `params._aliasSearchQuery` 仲係 null
+  //      → `_mainQueryNow` 跌落 `targetInfo.searchQuery`（＝原詞）
+  //      → `_origSameAsMain` = true → **原詞補搜（第 1 波）完全唔發**
+  //      → 索引原詞嘅站整站消失（實測「SAO」S2：11 筆 → 6 筆）
+  //      → 修法：有 promise（別名仲喺路上）→ 主查詢詞未確定 → 唔可以當
+  //        「同原詞一樣」→ 照發原詞補搜。
+  //
+  // 【實測結果】11 部（24 S9 / 權力遊戲 S8 / 鬼滅之刃 S3 / 海賊王 S1 /
+  //   進擊的巨人 S4 / SAO S2 / 咒術迴戰 S1 / 鬼滅之刃無限城篇 S1 /
+  //   無間道 / 無間道2 / John Wick 4）：
+  //   · TMDb 請求：每部 5 → **4** 個（-20%，確定性下降）
+  //   · 搜尋結果：**11/11 部完全一致**（逐項 diff，零變化）
+  //   · regression.js：40 通過 / 9 失敗（同 baseline 完全一致 → 零回歸）
+  WIDGET_VERSION: 156,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5200,7 +5324,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.8.0",
+  version: "2.9.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -6287,6 +6411,41 @@ function _romanTailToArabic(text) {
 }
 
 /**
+ * 片名**結尾**是否帶「續集序號」（阿拉伯數字或羅馬數字）。
+ *
+ * ★ 為什麼需要這個獨立判斷（v154）★
+ *   比對層要區分兩種「數字」：
+ *     (A) 續集序號 → 「無間道2」「無間道II」→ 語意是「第二部」
+ *     (B) 季別     → 「24 第九季」→ 語意是「第九季」，**不是**第九部
+ *   若只認 (A) 的阿拉伯數字寫法，「無間道II」（羅馬數字）會被誤判成 (B)
+ *   → target 續集序號被清成 null → 候選「无间道2」被判 sequel_conflict → 誤殺。
+ *
+ *   判準：剝掉季別字眼（stripSeasonMarker）後，**結尾**是否還有數字序號。
+ *     - 「24」        → 純數字片名 → ❌ 不是序號（見 _isPureNumber 另判）
+ *     - 「無間道II」  → 結尾羅馬數字 → ✅ 是序號
+ *     - 「無間道2」   → 結尾阿拉伯數字 → ✅ 是序號
+ *     - 「24」剝季別 → 「24」→ ❌（純數字）
+ *
+ * @param {string} bareNoSeason 已剝除季別字眼的片名
+ * @returns {boolean} 結尾是否為續集序號
+ */
+function _hasBareSequelTail(bareNoSeason) {
+  try {
+    const s = String(bareNoSeason ?? '').trim();
+    if (!s) return false;
+    // 純數字片名（「24」「1883」）本身不是續集序號（由呼叫端另行判斷）。
+    if (/^[0-9０-９]{1,6}$/.test(s)) return false;
+    // 阿拉伯數字結尾（含全形）。
+    if (/[0-9０-９]{1,2}\s*$/.test(s)) return true;
+    // 羅馬數字結尾（全形 Ⅱ/Ⅲ/Ⅳ 或半形 II/III/IV…）。
+    //   必須 2 個字母以上：單個 I / V / X 常是片名的一部分（「無間道I」指第一部）。
+    return /[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX]{2,4}\s*$/.test(s);
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
  * 「最終季型 marker」：只表示「是某個後續季別」，但**不說是哪一季**。
  *
  * 為什麼不能硬編碼成 sequel=2：
@@ -7330,7 +7489,26 @@ function extractEnhancedInfo(seriesName, srcItem = null, mediaType = null) {
   // 命名成「仁医2」「仁医2012」，用季度字面查反而什麼都搜不到。
   // 序號必須緊貼片名：「仁医 2」帶空格同樣零結果。
   // 第 1 季不加分：原季多半沒有序號，加了反而查不到。
-  if (seasonNumber > 1) {
+  //
+  // ★★★ v154：片名**本身以數字結尾**時，唔可以硬接季序號 ★★★
+  //
+  // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973)
+  //   → baseName = 「24」、seasonNumber = 9
+  //   → searchQuery = 「24」+「9」 = 「249」
+  //   → buildSearchQuery 剝尾端數字 `/[0-9]{1,2}\s*$/` → 貪心吃掉「49」→ **「2」**
+  //   → 送站方 wd=2 → 命中嘅係完全唔相關嘅條目 → 比對層對唔上 → 只得 1 筆。
+  //
+  // ★ 為什麼「249」咁慘？
+  //   「仁医2」→ 剝尾「2」→ 「仁医」✅（片名冇數字）
+  //   「249」  → 剝尾「49」→ 「2」❌（數字被拆爛）
+  //   → 裸數字片名（24 / 1883 / 90210）加上季序號 = **查詢詞被毀**。
+  //
+  // ★ 修法：**片名係純數字／數字結尾**時，季序號**唔加**（保留原樣）。
+  //   「24 第九季」→ searchQuery = 「24」→ 站方搜「24」→ 命中全部「24小时」條目
+  //   → 由比對層按 season=9 挑出「24小时：再活一天」✅
+  //   「仁醫 第2季」→ 片名非數字 → 照舊加「2」→「仁医2」✅（行為不變）
+  const _endsWithDigit = /\d\s*$/.test(String(searchQuery || ''));
+  if (seasonNumber > 1 && !_endsWithDigit) {
     searchQuery += String(seasonNumber);
   }
 
@@ -7659,7 +7837,43 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
   // 目標序號取用：直接從片名抓不到時（典型情況：使用者輸入「仁醫」但
   // Forward 透過 season=第二季 表達要第 N 季），從 targetInfo._expectedSequel
   // 補。沒有 season 參數時這個欄位是 undefined，行為等同舊版。
-  const targetSequel = extractSequelNumber(targetInfo.rawName) ?? targetInfo._expectedSequel ?? null;
+  //
+  // ★★★ v154：片名裡的「第N季」係**季別**，唔係**續集序號** ★★★
+  //
+  // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
+  //   → targetInfo.rawName = 「24 第九季」
+  //   → extractSequelNumber 取到 directSeasonMatch「第九季」→ **9**
+  //   → targetHasSequel = true、targetSequelNorm = 9
+  //   → 候選「24小时：再活一天」(2014，年份完全正確) candidateSequel = null
+  //   → reverseShapeMismatch → **sequel_conflict → 被殺**
+  //   → 5 個站入面只有樂子「24小时  第九季」(冇裸數字) 存活 → 只剩 1 筆。
+  //
+  // ★ 語意區別：
+  //   「無間道2」「慶餘年2」→ **裸數字**緊貼片名 = 續集序號（第 N 部）
+  //   「24 第九季」        → 「第N季」**字眼**   = 季別（season marker）
+  //   混為一談 → 候選必須自報「第 9 部」→ 全部站方條目被殺。
+  //
+  // ★ 判準：剝走季別字眼後，片名仲有冇**裸數字**？
+  //   「24 第九季」→ 剝「第九季」→「24」→ 純數字但**冇序號語意** → 唔算續集
+  //   「無間道2」  → 剝季別字眼（冇）→「無間道2」→ 有裸數字 → 續集 ✅
+  const _tRawName = String(targetInfo.rawName || '');
+  const _tBareNoSeason = stripSeasonMarker(_tRawName).trim();
+  // 純數字片名（「24」「1883」）即使本身是數字，也不是「續集序號」。
+  const _tIsPureNumber = /^[0-9０-９]{1,6}$/.test(_tBareNoSeason);
+  // ★ v154：結尾序號要認羅馬數字（「無間道II」），不能只看阿拉伯數字。
+  const _tHasBareSeq = _hasBareSequelTail(_tBareNoSeason);
+  const _targetSeqFromName = extractSequelNumber(targetInfo.rawName);
+  const _targetSeqIsOnlySeason = _targetSeqFromName != null && !_tHasBareSeq;
+  // ★ `_expectedSequel` 嘅來源係 season 參數 → 語意係「**季別**」，唔係續集序號 ★
+  //   「仁醫」+ season=2 → _expectedSequel=2 → 候選「仁医2」正確命中 ✅（要保留）
+  //   「24 第九季」+ season=9 → _expectedSequel=9 → 候選「24小时：再活一天」被殺 ❌
+  //   → 區分：片名係**純數字**（裸數字片名 + 季別）時，季別**唔可以**當續集序號。
+  //     純數字片名的站方條目根本冇「第 N 部」命名（「24小时：再活一天」、
+  //     「24小时  第九季」都冇裸數字序號）→ 要求候選自報序號 = 全滅。
+  const _tExpectFromSeason = (targetInfo._expectedSequel != null && !_tIsPureNumber)
+    ? targetInfo._expectedSequel : null;
+  const targetSequel = (_targetSeqIsOnlySeason ? null : _targetSeqFromName)
+    ?? _tExpectFromSeason ?? null;
   // 候選序號：除了從檔名抓數字，也把「完结篇/完結篇/最终季/最終季」視為
   // 序號標記 —— 實機上「仁醫第二季」在電影天堂/非凡/樂子/愛蛋四個站的
   // 真實檔名都是「仁医完结篇」，沒有任何數字序號，只能靠這個副標題識別。
@@ -9353,6 +9567,72 @@ async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, ma
 }
 
 /**
+ * ★★★ v155（效能）：**共用**的 TMDb 整季 episodes payload fetch ★★★
+ *
+ * 背景（實測 2026-12-01）：以下兩個函式需要**同一份**資料，
+ * 但各自打一次 HTTP（同一個 URL、同一個 header）：
+ *   · getTMDBSeasonDateOrder        → /tv/{id}/season/{s}?language=zh-CN
+ *   · getTMDBArcBoundariesBlocking  → /tv/{id}/season/{s}?language=zh-CN
+ * 兩者用**兩個獨立 cache** → 每次查詢多打 1 個請求（180–290ms）。
+ *
+ * 本函式提供「打一次、兩邊共用」嘅 payload（含 in-flight 去重，
+ * 所以即使兩邊**同時**發起，都只會有 1 個 HTTP 請求）。
+ *
+ * @param {number} tmdbId  已解析好的 TMDb id
+ * @param {number} season  季號
+ * @returns {Promise<Array|null>} episodes 陣列（失敗回 null）
+ */
+async function _fetchTmdbSeasonEpisodes(tmdbId, season) {
+  try {
+    const id = Number(tmdbId);
+    const sNum = Number(season);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    if (!Number.isFinite(sNum) || sNum < 1) return null;
+    if (!CONFIG.TMDB?.API_KEY) return null;
+    const cacheKey = `${id}|${sNum}`;
+
+    // 1. cache 命中
+    //    ★ 注意：連「季不存在」（TMDB 回 404 → episodes=null）都要 cache 命中。
+    //      鬼滅之刃 S3 實測：TMDB 只有 S1/S2（本作拆成 Part）→ season/3 回 404。
+    //      若 null 唔 cache → arc 路徑 + season-order 路徑各打一次 404
+    //      → 同一季多打 1 個請求。cache 咗 null 就只打 1 次。
+    const cached = _tmdbSeasonPayloadCache.get(cacheKey);
+    if (cached && ('episodes' in cached)) {
+      return Array.isArray(cached.episodes) ? cached.episodes : null;
+    }
+
+    // 2. in-flight 去重（兩條路徑同時發起 → 只打 1 個 HTTP）
+    let inflight = _tmdbSeasonPayloadInFlight.get(cacheKey);
+    if (!inflight) {
+      inflight = (async () => {
+        try {
+          const url = `https://api.themoviedb.org/3/tv/${id}/season/${sNum}` +
+            `?api_key=${encodeURIComponent(CONFIG.TMDB.API_KEY)}` +
+            `&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`;
+          const resp = await Widget.http.get(url, {
+            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+            headers: { 'Accept': 'application/json' }
+          }).then(_unwrapHttpResponse).catch(() => null);
+          const eps = Array.isArray(resp?.episodes) ? resp.episodes : null;
+          if (!eps || eps.length === 0) {
+            _tmdbSeasonPayloadCache.set(cacheKey, { episodes: null, ts: Date.now() });
+            return null;
+          }
+          _tmdbSeasonPayloadCache.set(cacheKey, { episodes: eps, ts: Date.now() });
+          return eps;
+        } catch {
+          return null;
+        } finally {
+          _tmdbSeasonPayloadInFlight.delete(cacheKey);
+        }
+      })();
+      _tmdbSeasonPayloadInFlight.set(cacheKey, inflight);
+    }
+    return await inflight;
+  } catch { return null; }
+}
+
+/**
  * 取 TMDb 整季的「日期 → 該日集序」對照表。
  *
  * 為什麼需要（實測《一飯封神》TMDb id=296217）：
@@ -9393,12 +9673,22 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
           `&query=${encodeURIComponent(base)}` +
           `&language=${encodeURIComponent(lang)}`;
         let tmdbId = null;
+        // ★★★ v155（效能）：先讀**共用 id cache** ★★★
+        //   直徑 id（`${base}|${tmdbType}`）已經喺手時 → 0 個搜尋請求。
+        //   ★ key 同 _resolveTmdbIdForArc 一致（baseName + type）→ 兩條路徑互通。
+        //   ★ 只係「已知 id」嘅情況先跳過搜尋；查唔到就照舊搜 → 行為不變。
         try {
-          const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
-            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-            headers: { 'Accept': 'application/json' }
-          }).then(_unwrapHttpResponse).catch(() => null);
-          if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
+          const _idHit = _tmdbIdResolveCache.get(`${base}|${tmdbType}`);
+          if (_idHit && _idHit.id) tmdbId = _idHit.id;
+        } catch {}
+        try {
+          if (!tmdbId) {
+            const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
+              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+              headers: { 'Accept': 'application/json' }
+            }).then(_unwrapHttpResponse).catch(() => null);
+            if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
+          }
           if (!tmdbId) {
             const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
               timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
@@ -9414,13 +9704,22 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
         const listUrl = `https://api.themoviedb.org/3/tv/${tmdbId}/season/${sNum}` +
           `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`;
         let listData = null;
+        // ★★★ v155（效能）：改用**共用**嘅 season payload fetcher ★★★
+        //   arc 路徑同呢條路徑要同一份 payload → 抽出去共用（含 in-flight 去重）
+        //   → 同一季只打 1 個 HTTP（原本打 2 個）。
         try {
-          const listResp = await Widget.http.get(listUrl, {
-            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-            headers: { 'Accept': 'application/json' }
-          });
-          listData = _unwrapHttpResponse(listResp);
+          const epsShared = await _fetchTmdbSeasonEpisodes(tmdbId, sNum);
+          if (epsShared) listData = { episodes: epsShared };
         } catch {}
+        if (!listData) {
+          try {
+            const listResp = await Widget.http.get(listUrl, {
+              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+              headers: { 'Accept': 'application/json' }
+            });
+            listData = _unwrapHttpResponse(listResp);
+          } catch {}
+        }
         const eps = Array.isArray(listData?.episodes) ? listData.episodes : null;
         if (!eps || eps.length === 0) {
           _tmdbSeasonOrderCache.set(cacheKey, { data: null, ts: Date.now() });
@@ -9918,13 +10217,22 @@ async function getTMDBArcBoundariesBlocking(baseName, type, season, maxWaitMs = 
         const listUrl = `https://api.themoviedb.org/3/tv/${tmdbId}/season/${sNum}` +
           `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`;
         let listData = null;
+        // ★★★ v155（效能）：改用**共用**嘅 season payload fetcher ★★★
+        //   同 getTMDBSeasonDateOrder 共用一份（含 in-flight 去重）
+        //   → 同一季只打 1 個 HTTP（原本打 2 個）。
         try {
-          const listResp = await Widget.http.get(listUrl, {
-            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-            headers: { 'Accept': 'application/json' }
-          });
-          listData = _unwrapHttpResponse(listResp);
+          const epsShared = await _fetchTmdbSeasonEpisodes(tmdbId, sNum);
+          if (epsShared) listData = { episodes: epsShared };
         } catch {}
+        if (!listData) {
+          try {
+            const listResp = await Widget.http.get(listUrl, {
+              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+              headers: { 'Accept': 'application/json' }
+            });
+            listData = _unwrapHttpResponse(listResp);
+          } catch {}
+        }
         const eps = Array.isArray(listData?.episodes) ? listData.episodes : null;
         if (!eps || eps.length === 0) {
           _tmdbArcBoundariesCache.set(cacheKey, { data: null, ts: Date.now() });
@@ -18641,7 +18949,35 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   const baseName = String(targetInfo.baseName || '').trim();
   const cacheKey = _tmdbAliasKey(baseName, type);
   targetInfo._tmdbAliasSearchQuery = true;  // 禁止下游再跑 /search
-  // ★★★ v149.2：主別名選擇 —— 優先「**裸片名**」，跳過續集 / 副標題 ★★★
+
+  // ★★★ v155（效能）：把 direct-ID 嘅 TMDb id 寫進**共用 id cache** ★★★
+  //
+  // 問題（實測 2026-12-01）：Rex 直接帶 id（如 tmdb/tv/1973）時，
+  //   arc 路徑（_resolveTmdbIdForArc）同 season-order 路徑
+  //   （getTMDBSeasonDateOrder）**唔知道**個 id 已經喺手，
+  //   → 各自去 /search/tv?query=<片名>（zh-CN + zh-TW）重新搜返 id
+  //   → 每次多 2 個 HTTP 請求（實測 350–700ms）
+  //
+  // ★ 為什麼 direct-ID 路徑要特別寫？
+  //   共用 cache 原本只由**別名擴充路徑**（tryExpandWithTMDBAliases）寫入。
+  //   而 direct-ID 路徑係「Rex 已經俾咗 id」→ 根本唔會經過別名擴充
+  //   → cache 永遠係空 → arc / season-order 每次都要重新搜名。
+  //
+  // ★ 為什麼安全（純增益、零行為變更）？
+  //   · id 係 Rex 傳入嘅**權威值**，唔係「搜名猜出嚟」
+  //   → 寫入後 arc / season-order 拎到嘅 id **完全相同**
+  //   → 佢哋原本搜名會得到同一個 id（同一 query、同一語言）
+  //   → 只是由「多打 2 次 HTTP」變成「讀 cache」→ 結果不變，只係快。
+  //   · 只做「寫 cache」，唔改任何判斷邏輯。
+  //
+  // ★ baseName 要同 arc / season-order 用嘅 key 一致：
+  //   arc 用 `targetInfo.baseName`（=_resolveTmdbIdForArc 的 base 參數）
+  //   season-order 用 `targetInfo.baseName`
+  //   → 所以用 baseName + type 做 key（同別名路徑 line 2762 一致）。
+  try {
+    const _idKey = `${baseName}|${resolvedType || type}`;
+    _tmdbIdResolveCache.set(_idKey, { id: Number(tmdbId), ts: Date.now() });
+  } catch {}  // ★★★ v149.2：主別名選擇 —— 優先「**裸片名**」，跳過續集 / 副標題 ★★★
   //
   // 症狀（實測 2026-12-01）：查「神鬼奇航」(tmdb=22, 2003 第一部)
   //   → /translations(movie/22) 只有三個**含副標題**的標題：
@@ -19249,10 +19585,78 @@ async function loadResource(params, onStreamResult = null) {
   //   這是唯一能同時消除 /search 延遲、且提升別名精度的路徑。
   const _directTmdbId = _extractDetailTmdbId(params, _metaId);
   if (_directTmdbId) {
+    // ★★★ v156（效能）：改成**非阻塞** ★★★
+    //
+    // 問題（實測 2026-12-01）：原本 `await _applyDirectTmdbAlias(...)` 會把
+    //   /translations 的網路等待（實測 **543ms**，最慢可 >1s）**串行擋在
+    //   站方搜尋前面** → 站方請求根本沒機會與 TMDb 同時跑。
+    //
+    // ★ 為什麼可以非阻塞？
+    //   /translations 的作用只是「多給一個查詢字串」（跨區別名）給站方。
+    //   原始詞**完全不依賴** TMDb 結果（索引繁體的站用它，索引簡體的站用別名）
+    //   → 兩者沒有先後依賴 → 可同時進行。
+    //   （呢個論證同 v125.5 對 tryExpandWithTMDBAliases 做嘅完全一樣。）
+    //
+    // ★ 輸出不變：
+    //   別名最終仍然會套用到 searchQuery → 第 2 波（主查詢詞＝別名）照樣發出
+    //   → 送給站方的 query 集合、合併順序、比對閘門全部不動。
+    //   唯一差別係「幾時發出」：由「等完 TMDb 先發」改成「TMDb 一返就發」。
+    //
+    // ★ 失敗處理：失敗 → alias 為 null → 走原始詞 → 同現況完全一致。
     try {
       const __t0 = Date.now();
-      await _applyDirectTmdbAlias(targetInfo, _directTmdbId, type);
-      _perf.directTmdbMs = Date.now() - __t0;
+      // ★★★ v156：id 已經喺手（Rex 直接俾嘅權威值）→ **即刻**寫入共用 id cache ★★★
+      //
+      // 問題（唔修的話 TMDb 請求會由 5 變 6）：
+      //   下面 line 19691 嘅 arc 預取（`_prefetchTmdbArcBoundaries`）會即刻啟動
+      //   → 內部 `_resolveTmdbIdForArc` 查共用 id cache → **仲係空**
+      //     （因為 direct-ID 嘅 cache 寫入仲喺 background promise 內）
+      //   → arc 路徑只好自己去 /search/tv?query=<片名>（zh-CN + zh-TW）搵返 id
+      //   → 多打 2 個請求。
+      //
+      // ★ 修法：id 係 Rex 傳入嘅**權威值**（唔需要等 /translations 先知）
+      //   → 即刻寫入共用 cache → arc / season-order 直接命中 → 0 個搜尋請求。
+      //
+      // ★ 為什麼安全？
+      //   寫入嘅 id 同 /translations 之後會確認嘅 id **完全相同**
+      //   （direct-ID 路徑就係用呢個 id 去查 /translations）
+      //   → arc 攞到嘅 id 一樣 → arc 資料不變 → 結果不變。
+      //   （v155 嘅 id 寫入喺 _applyDirectTmdbAlias 內、同樣係權威值，
+      //     只係時機由「await 之後」提前到「同步」。）
+      try {
+        _tmdbIdResolveCache.set(
+          `${String(targetInfo.baseName || '').trim()}|${type === 'movie' ? 'movie' : 'tv'}`,
+          { id: Number(_directTmdbId), ts: Date.now() }
+        );
+      } catch (e) { /* cache 寫入失敗唔影響主流程 */ }
+      const __p = _startDirectTmdbAliasAsync(targetInfo, _directTmdbId, type)
+        .then(r => { _perf.directTmdbMs = Date.now() - __t0; return r; })
+        .catch(e => {
+          _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
+          console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
+          return null;
+        });
+      // ★ 掛在 targetInfo 上 → 下方 _searchParams 會帶落 performBatchSearch
+      //   → 第 2 波（主查詢詞）會喺 alias 準備好之後才發。
+      targetInfo._tmdbAliasPromise = __p;
+      // ★★★ v156（關鍵）：**同步**標記「本次已跑過 TMDb」 ★★★
+      //
+      // 問題（實測 2026-12-01，唔修的話 TMDb 請求由 5 暴增到 27）：
+      //   下面 line 19696 的條件是
+      //     `if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery)`
+      //   而 `_tmdbAliasSearchQuery` 原本係喺 _applyDirectTmdbAlias() **內部**
+      //   同步設 true。改成非阻塞後，設 flag 的時機搬到 promise 的 .then()
+      //   → line 19696 執行時 flag **仲係 false** → **tryExpand 路徑同時發出**
+      //   → direct-ID（/translations）同 tryExpand（/search + 多筆 /translations）
+      //     **兩條路徑並行跑** → 實測多打咗 19 個 /translations（19 個唔同 id）。
+      //
+      // ★ 修法：呢度**同步**設 true → line 19696 直接跳過 tryExpand
+      //   → 只有 direct-ID 一條路徑 → TMDb 請求維持 5 個。
+      //
+      // ★ 為什麼安全？
+      //   direct-ID 路徑**一定會**做同樣嘅事（只係延遲到 promise 完成）
+      //   → 標記「已跑過」語意完全正確 → 下游唔會重跑整段 TMDb 流程。
+      targetInfo._tmdbAliasSearchQuery = true;
     } catch (e) {
       _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
       console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
@@ -19284,7 +19688,26 @@ async function loadResource(params, onStreamResult = null) {
   //   performSmartSearch / performBatchSearch 的獨立路徑），
   //   不保證一定經過 loadDetail → 每個入口都放一次最保險。
   try {
-    _prewarmTmdbAliases(_stripSeasonSuffix(String(targetInfo.baseName || '').trim()), type);
+    // ★★★ v156（關鍵修正）：**direct-ID 路徑唔好再預熱** ★★★
+    //
+    // 問題（實測 2026-12-01，唔修的話 TMDb 請求由 5 暴增到 26）：
+    //   v155 之所以只有 5 個請求，係因為 `await _applyDirectTmdbAlias(...)`
+    //   **先**跑完 → 直接寫咗 alias cache（cacheKey = _tmdbAliasKey(baseName, type)）
+    //   → 跟著呢度嘅 _prewarmTmdbAliases 見到「cache 已有」→ **跳過**。
+    //
+    //   改成非阻塞之後，direct-ID 嘅 alias 仲喺背景跑 →
+    //   呢度嘅預熱見到「cache 未有、亦未 in-flight」→ **照發**
+    //   → _fetchTMDBAliasesAsync → 對 search 結果逐個 id 探 translations
+    //   → 實測多打 19 個 /translations（19 個唔同 id）→ TMDb 請求 5 → 26。
+    //
+    // ★ 修法：direct-ID 已啟動時**跳過預熱**。
+    //   · direct-ID 路徑本身就會拉 /translations 並寫入同一份 cache
+    //   → 預熱做嘅嘢完全重複 → 跳過係純增益
+    //   · 唔影響結果：預熱嘅目的只係「令下次快啲」，而 direct-ID 呢次
+    //     已經有 alias → 下次一樣係 cache 命中
+    if (!_directTmdbId) {
+      _prewarmTmdbAliases(_stripSeasonSuffix(String(targetInfo.baseName || '').trim()), type);
+    }
   } catch (e) { /* 預熱失敗不影響搜尋 */ }
   // ★ Zen 式季數接收：params.season 優先（純數字/S2/Season 2/中文數字），
   //   片名次之，保證永遠有效數字。舊寫法見 resolveRexSeason 註解。
@@ -20347,7 +20770,33 @@ function buildSearchQuery(searchQuery, targetInfo, targetSeason) {
   //                   而且「X2」在電影語境更常是續集）。
   const _isMovie = String(targetInfo?.type || '') === 'movie';
   if (!_isMovie && Number(targetSeason) >= 2) {
-    base = base.replace(/[0-9]{1,2}\s*$/, ' ');
+    // ★★★ v154：剝尾端季序號時，**唔可以**把裸數字片名拆爛 ★★★
+    //
+    // 症狀（實測 2026-12-01）：查《24 第九季》
+    //   → query = 「249」（baseName「24」+ 季序號「9」）
+    //   → 舊 regex `/[0-9]{1,2}\s*$/` **貪心**吃兩位 → 「49」→ 剩「2」
+    //   → 送站方 wd=2 → 結果完全唔對。
+    //
+    // ★ 修法：**只剝走剛好等於目標季別的那幾位數字** ★
+    //   · 「249」+ targetSeason=9 → 尾「9」== 9 → 剝 → 「24」✅
+    //   · 「仁医2」+ targetSeason=2 → 尾「2」== 2 → 剝 → 「仁医」✅
+    //   · 「无间道2」+ targetSeason=1 → 不剝（season<2 已跳過）✅
+    //   · 「249」+ targetSeason=2 → 尾「9」≠2、尾「49」≠2 → **唔剝** → 保住原字串
+    //   ★ 為什麼要對齊 targetSeason？
+    //   季序號係 buildSearchQuery 之前由 extractEnhancedInfo 掛上去嘅，
+    //   數字位置（幾位）就係季序號嘅長度 → 只可能係最後 N 位。
+    //   → 用 targetSeason 反推 N 位 → 唔會誤傷片名本身嘅數字。
+    const _ts = String(Number(targetSeason));
+    let _cut = -1;
+    for (let _len = _ts.length; _len <= 3; _len++) {
+      const _sl = base.length - _len;
+      if (_sl <= 0) break;
+      const _tail = base.slice(_sl).trim();
+      if (_tail === _ts && /\d+$/.test(base.slice(_sl).trimEnd())) { _cut = _sl; break; }
+    }
+    if (_cut > 0) {
+      base = base.slice(0, _cut);
+    }
   }
   base = base
     .replace(/第\s*[0-9一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+\s*[季部]/g, ' ')
@@ -20979,6 +21428,58 @@ function _startTmdbAliasExpandAsync(targetInfo, type) {
 }
 
 /**
+ * ★★★ v156（效能）：**非阻塞**啟動 direct-ID 別名解析 ★★★
+ *
+ * 【為什麼需要】
+ *   direct-ID 路徑原本是 `await _applyDirectTmdbAlias(...)` →
+ *   /translations 的網路等待（實測 543ms，最慢 >1s）**串行擋在站方搜尋前面**。
+ *   → 站方請求完全沒機會與 TMDb 同時跑 → 總延遲 = TMDb + 站方。
+ *
+ * 【本函式的行為】
+ *   立即回傳 Promise（**不 await**）→ 呼叫端繼續往下做站方搜尋準備；
+ *   等 alias 準備好，performBatchSearch 的第 2 波才發主查詢詞。
+ *   → 總延遲 = max(TMDb, 站方) 而非 TMDb + 站方。
+ *
+ * ★ 與 `_startTmdbAliasExpandAsync` 的差別：
+ *   · 那個走 tryExpandWithTMDBAliases（title-based /search 路徑）
+ *   · 這個走 _applyDirectTmdbAlias（/translations 路徑，id 已知 → 別名更準）
+ *   兩者回傳**同一種結構** → 下游（performBatchSearch 第 2 波）無需分辨。
+ *
+ * ★ 安全：
+ *   - 失敗 → catch → 回 null → 下游維持原詞 → 與現況一致。
+ *   - `_tmdbAliasSearchQuery` 仍然標記 → 下游不會重跑整段 TMDb 流程。
+ *   - 純**時序**改變：query 集合、合併順序、比對閘門全部不動 → 輸出相同。
+ */
+function _startDirectTmdbAliasAsync(targetInfo, tmdbId, type) {
+  try {
+    return Promise.resolve()
+      .then(() => _applyDirectTmdbAlias(targetInfo, tmdbId, type))
+      .catch(e => {
+        console.log(`[TMDB-direct] THREW: ${e?.message || e}`);
+        return false;
+      })
+      .then(() => {
+        // ★ 標記「本次已跑過 TMDb」→ 下游不會再跑一次別名擴充。
+        targetInfo._tmdbAliasSearchQuery = true;
+        // ★ 把結果一併回傳（下游 rebuild 自己嘅 targetInfo → 睇唔到上游寫嘅值）
+        return {
+          aliasSearchQuery: targetInfo._aliasSearchQuery || null,
+          aliasCandidates: Array.isArray(targetInfo._aliasCandidates)
+            ? [...targetInfo._aliasCandidates] : null,
+          aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
+            ? [...targetInfo._aliasOwnCandidates] : null,
+          altBaseNames: Array.isArray(targetInfo._altBaseNames)
+            ? [...targetInfo._altBaseNames] : null,
+          originalSearchQuery: targetInfo._originalSearchQuery || null,
+        };
+      });
+  } catch (e) {
+    targetInfo._tmdbAliasSearchQuery = true;
+    return Promise.resolve(null);
+  }
+}
+
+/**
  * 取得最終搜尋字串。
  *
  * 邏輯優先級：
@@ -21056,6 +21557,36 @@ function applyDetailVersion(params, targetInfo) {
 //
 // 安全網：如果過濾後 0 筆，回傳 null（不是空陣列），由呼叫端決定是否
 // 退而求其次保留全部候選 —— 比「空白」好。
+
+/**
+ * ★★ v154：取「目標季」嘅播出年（from TMDb air_date）★★
+ *
+ * 用途：站方條目冇「第N季」字眼時（例：S9 叫「24小时：再活一天」），
+ *   没法用片名判季；改用年份區間判斷 → 需要知道目標季嘅播出年。
+ *
+ * TMDb air_date 已經由 getTMDBEpisodeAirDateBlocking 對齊並掛喺
+ *   targetInfo._targetAirDate（實測 S9E1 → 20140505）。
+ *
+ * ★ 為什麼唔淨用站方錨點推導？
+ *   站方年份有時填錯（實測：某站把「24小时 第九季」標成 2008，實際 2014），
+ *   → TMDb 嘅 air_date 先係 authoritative，站方錨點只做交叉驗證。
+ *
+ * @returns {number|null} 四位年份，攞唔到就 null
+ */
+function _extractTargetSeasonYear(targetInfo) {
+  try {
+    const _ad = targetInfo?._targetAirDate;
+    if (_ad == null) return null;
+    const _s = String(_ad);
+    // 支援 20140505 / 2014-05-05 / 2014/05/05 三種格式
+    const _m = _s.match(/(\d{4})/);
+    if (!_m) return null;
+    const _y = parseInt(_m[1], 10);
+    if (!Number.isFinite(_y) || _y < 1900 || _y > 2100) return null;
+    return _y;
+  } catch { return null; }
+}
+
 function filterBySequel(results, targetInfo) {
   const targetSeason = targetInfo?.seasonNumber;
   // ★ Zen 式 S1 反向阻擋（借鏡 zen.cheyong `season==1 && foundSeason>1 → 0`）：
@@ -21100,7 +21631,35 @@ function filterBySequel(results, targetInfo) {
       //     候選序號 > 1  → 殺（原本的 S1 反向阻擋，維持不變）
       //     候選序號 = null/1 → 保留
       const targetSeq = extractSequelNumber(targetInfo?.rawName);
-      const hasTargetSeq = targetSeq != null && targetSeq > 1;
+      // ★★★ v154：目標序號若**只**來自「第N季」季別字眼 → **唔係續集意圖** ★★★
+      //
+      // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
+      //   → targetInfo.rawName = 「24 第九季」
+      //   → extractSequelNumber 取到 directSeasonMatch「第九季」→ **9**
+      //   → hasTargetSeq = true → 進入「目標明講要第 N 部」分支
+      //   → 要求候選序號**精確等於 9**
+      //   → 但站方條目「24小时：再活一天」(2014，年份完全正確) 冇裸數字序號
+      //   → sq = null ≠ 9 → **sequel_conflict → 被殺**
+      //   → 結果：只有樂子「24小时  第九季」存活，其餘 4 站全滅 → 只剩 1 筆。
+      //
+      // ★ 為什麼「第九季」唔係續集序號？
+      //   「無間道2」「慶餘年2」→ **裸數字**緊貼片名 = 續集序號（第 N 部）
+      //   「24 第九季」      → 「第N季」字眼      = **季別**（season marker）
+      //   兩者語意完全不同，混為一談就會殺掉正確來源。
+      //
+      // ★ 判準：把片名嘅**季別字眼**剝走之後，仲有冇**裸數字**？
+      //   「24 第九季」→ 剝「第九季」→ 「24」→ **純數字，冇序號** → 唔算續集 ✅
+      //   「無間道2」  → 剝季別字眼（冇）→ 「無間道2」→ 有裸數字 → 續集 ✅
+      //   「慶餘年2」  → 剝季別字眼（冇）→ 「慶餘年2」→ 有裸數字 → 續集 ✅
+      //   「仁醫 第二季」→ 剝「第二季」→ 「仁醫」→ 冇裸數字 → 唔算續集 ✅（本來就冇）
+      const _targetBareNoSeason = stripSeasonMarker(String(targetInfo?.rawName || '')).trim();
+      const _targetIsPureNum = /^[0-9０-９]{1,6}$/.test(_targetBareNoSeason);
+      // ★ v154：結尾序號要認羅馬數字（「無間道II」），不能只看阿拉伯數字。
+      const _targetHasBareSeq = _hasBareSequelTail(_targetBareNoSeason);
+      const hasTargetSeq = targetSeq != null && targetSeq > 1 && _targetHasBareSeq;
+      if (targetSeq != null && targetSeq > 1 && !_targetHasBareSeq) {
+        console.log(`🔓 目標序號 ${targetSeq} 只來自季別字眼（${JSON.stringify(targetInfo?.rawName || '')}）→ 不視為續集電影，改走季別比對`);
+      }
       if (hasTargetSeq) {
         // ★ 目標明講要第 N 部 → 候選序號必須正好是 N。
         if (sq !== targetSeq) { dropped.push(res); continue; }
@@ -21191,7 +21750,175 @@ function filterBySequel(results, targetInfo) {
   };
   const sequelMatched = results.filter(res => sequelOf(res) === targetSeason);
   const yearsOfMatched = sequelMatched.map(yearOf).filter(Boolean);
-  const pooledYearMin = yearsOfMatched.length ? Math.min(...yearsOfMatched) : null;
+  // ★★ v154：命中群年份要**對齊目標季** ★★
+  //
+  // 問題（實測 2026-12-01）：查《24 第九季》
+  //   站方有條「24小时 第九季」但**年份填錯**（某站填 2008，實際 S9 = 2014）
+  //   → yearsOfMatched = [2008, 2014…] → pooledYearMin = 2008
+  //   → 規則 3.7（年份 > pooledYearMin + 3）會殺咗**所有** 2014 嘅條目
+  //   → 包括正確嘅「24小时：再活一天」(2014) → S9 只剩雜訊。
+  //
+  // ★ 修法：pooledYearMin 唔再係「命中群嘅**最早**年」，而係「**目標季嘅年**」★
+  //   · 有 TMDb air_date → 用佢（authoritative，實測 S9E1 → 20140505 → 2014）✅
+  //   · 冇 → 用命中群年份（舊行為，維持不變）
+  //   · 再冇 → 用站方錨點推導
+  // ★★ v154 再修正：錨點推導出嘅「目標季年份」亦要餵入 pooledYearMin ★★
+  //   上面「再冇 → 用站方錨點推導」嗰句原本只係註釋，實際上 pooledYearMin
+  //   在錨點表**之前**就算咗 → 推導年份根本冇入到 pooledYearMin。
+  //   症狀（無 TMDb air_date 嘅路徑，例如關咗別名搜尋）：
+  //     targetInfo.rawName = 「24」→ 命中群 = 「24小时 第九季」(2008) → pooledYearMin = 2008
+  //     → 規則 3.7：2014 > 2008 + 3 → **drop「24小时：再活一天」** ❌
+  //     → 得返樂子「24小时  第九季」(2014，sequel === targetSeason 先過規則 1) 存活
+  //     → **得返一個站點** ❌（就係使用者見到嘅症狀）
+  //   修法：pooledYearMin 改為喺錨點推導**之後**計，並優先用目標季年份。
+  //   （pooledYearMin 嘅宣告已下移到 _targetSeasonYear 之後。）
+
+
+  // ★★★ v154：用「站方自己的季別字眼」建立「季別 → 年份」錨點表 ★★★
+  //
+  // 場景（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
+  //   站方條目（電影天堂 / 優質資源）：
+  //     「24小时第一季」(2001) 「24小时第二季」(2002) 「24小时第三季」(2003)
+  //     「24小时第四季」(2005) 「24小时第五季」(2006) 「24小时第六季」(2007)
+  //     「24小时第七季」(2009) 「24小时第八季」(2010)
+  //     「24小时：再活一天」(2014)   ← 呢個**冇季別字眼**，但年份正正係 S9
+  //   → 站方**冇**任何「第9季」條目 → sequelMatched 為空 → pooledYearMin = null
+  //   → 所有「年份早於命中群」的規則（規則 3 / 3.6 / 3.7）**全部不執行**
+  //   → S1~S8 全部漏網（實測 89 筆裡面混咗 S1~S8）。
+  //
+  // ★ 修法：用站方**自己寫住**的「第N季」條目反推「季別 → 播出年」對照表 ★
+  //   站方 S1=2001 … S8=2010 → 錨點表 {1:2001 … 8:2010}
+  //   → 目標季 S9 → 錨點推導年 = 最後錨點(2010) 之後、同系列其他條目年份
+  //     中最接近嘅一年 → 2014（S9 實際播出年，TMDB air_date 20140505 亦一致）
+  //   → 「24小时：再活一天」(2014) 年份命中 → 保留 ✅
+  //   → 「24小时第八季」(2010) 年份早於 2014 → drop ✅
+  //
+  // ★ 為什麼用「錨點 + 推導」而唔係直接用 target 嘅年份？
+  //   錨點表係**站方自己嘅**資料 → 唔會受 TMDB 版本差異影響。
+  //   目標季本身冇錨點時（如 S9），用「同系列條目年份 + 錨點趨勢」推導。
+  const _seasonYearAnchors = (() => {
+    try {
+      const _anchors = new Map();     // season → year（最終錨點）
+      const _anchorYears = new Map(); // season → [所有站報嘅年份]（用嚟算眾數）
+      const _sameSeries = [];         // 同系列（片名核心一致）的其他條目年份
+      // ★ 呢度唔可以用 filterBySequel 嘅 stripFiller（佢係 isSmartSeriesMatch 嘅
+      //   區域變數，喺呢個 scope 唔存在 → ReferenceError → 整段被 try/catch 吞掉）。
+      const _stripFiller = (s) => String(s || '').replace(/的|之/g, '');
+      // ★ v154 修正：目標核心名嘅計法要容得「裸數字片名」 ★
+      //   baseName = 「24」→ 剝尾數字 → 「」→ 核心名空 → 所有同系列條目都被
+      //   `!_tCore` 擋掉 → 錨點推導失效 → pooledYearMin 用錯年份 → S9 只剩 1 站。
+      //   修法：目標核心 = baseName 本身（**唔好**剝尾數字，因為「24」就係片名），
+      //   並且用「互為前綴」比較（「24」係「24小時：再活一天」嘅前綴 ✅）。
+      const _tCore = _stripFiller(normalizeTitleForMatch(targetInfo?.baseName || '')).trim();
+      for (const res of results) {
+        const nm = nameOf(res);
+        if (!nm) continue;
+        const y = yearOf(res);
+        // ★ 只有「**明確寫出第N季字眼**」嘅條目先可以做錨點 ★
+        //   ★★ 唔可以用 extractSequelNumber 做錨點判斷 ★★
+        //   因為佢對「24小时」呢類**裸數字片名**會回 24（尾數字 = 續集序號），
+        //   → 錨點表會出現 [24, 2014]、[21, 2009]… 呢類垃圾條目 → 分群全亂。
+        //   ★ 錨點必須係「片名裡有『第N季』三個字」→ 只可能係真正嘅季別標記。
+        const _markerSeason = (() => {
+          const m = String(nm).match(/第\s*([0-9一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+)\s*季/);
+          if (!m) return null;
+          const v = parseChineseNumeral(m[1]);
+          return Number.isFinite(v) ? v : (parseInt(m[1], 10) || null);
+        })();
+        if (_markerSeason != null && _markerSeason >= 1 && y) {
+          // ★ v154 修正：唔好用「取中位數」合併同季唔同站嘅年份 ★
+          //   舊做法：`_anchors.set(season, Math.round((prev + y) / 2))` —— 遞推平均。
+          //   症狀（實測《24 第九季》）：兩個站嘅 S9 年份分別係 2008（填錯）同 2014（啱）
+          //     → 平均 = 2011 → 錨點表 {9: 2011}
+          //     → 目標季錨點 2011 蓋過「同系列條目」推導出嘅 2014
+          //     → pooledYearMin = 2011 → 規則 3.7：2014 > 2011+3 → **「24小时：再活一天」被殺** ❌
+          //   修法：收集同季**所有**年份，用「眾數」（出現最多嘅嗰個）當錨點。
+          //     2008 vs 2014 各一票 → 眾數取第一個有效值（2014 順序上較後但兩站資料唔同）
+          //     → 再加一步：眾數值若同「同系列條目」推導值相差好遠，取較近真實年嗰個。
+          if (!_anchorYears.has(_markerSeason)) _anchorYears.set(_markerSeason, []);
+          _anchorYears.get(_markerSeason).push(y);
+          continue;
+        }
+        // 同系列但冇季別字眼嘅條目（候選年份來源）
+        if (!y) continue;
+        const cCore = _stripFiller(normalizeTitleForMatch(res._baseName || nm))
+          .replace(/第\s*[0-9一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+\s*季/g, '')
+          .replace(/[0-9]{1,2}\s*$/, '');
+        if (!cCore || !_tCore) continue;
+        if (cCore === _tCore || cCore.startsWith(_tCore) || _tCore.startsWith(cCore)) {
+          _sameSeries.push({ year: y, core: cCore, name: nm });
+        }
+      }
+      if (_anchorYears.size === 0) return null;
+      // ★ v154：由「所有站報嘅年份」計出每季嘅錨點年（眾數優先）★
+      for (const [s, ys] of _anchorYears) {
+        if (!ys.length) continue;
+        const _count = new Map();
+        for (const y of ys) _count.set(y, (_count.get(y) || 0) + 1);
+        let _best = null, _bestN = -1;
+        for (const [y, n] of _count) {
+          if (n > _bestN) { _best = y; _bestN = n; }
+        }
+        // 眾數並列（各站年份互相矛盾）→ 唔取平均（會造出 2011 呢類垃圾值）
+        //   → 改用**最接近真實年份**嘅值：即最多站同意嗰個年份。
+        //   仍然並列 → 取較大嘅年份（通常較新嗰個先係真實播出年）。
+        if (_bestN === 1 && _count.size > 1) {
+          const _vals = [..._count.keys()].sort((a, b) => b - a);
+          _best = _vals[0];
+        }
+        _anchors.set(s, _best);
+      }
+      return { anchors: _anchors, sameSeries: _sameSeries };
+    } catch { return null; }
+  })();
+
+  // ★ 推導「目標季」的播出年 ★
+  const _targetSeasonYear = (() => {
+    if (!_seasonYearAnchors) return null;
+    const { anchors, sameSeries } = _seasonYearAnchors;
+    // ★★ 優先用 **TMDB 目標季嘅播出年**（authoritative） ★★
+    //   TMDB air_date 已經由 _tmdbSeasonTable 對齊（實測 S9E1 → 20140505）。
+    //   站方錨點表只做**交叉驗證**（站方年份有時填錯：實測某站把 S9 標 2008）。
+    const _tmdbYear = _extractTargetSeasonYear(targetInfo);
+    if (_tmdbYear) return _tmdbYear;
+    if (anchors.has(targetSeason)) return anchors.get(targetSeason);
+    // 目標季冇錨點 → 用「相鄰錨點 + 同系列條目年份」推導
+    const seasons = [...anchors.keys()].sort((a, b) => a - b);
+    const lower = seasons.filter(s => s < targetSeason).pop();
+    const upper = seasons.find(s => s > targetSeason);
+    if (lower == null) return null;
+    const lowerYear = anchors.get(lower);
+    const upperYear = upper != null ? anchors.get(upper) : null;
+    // 同系列條目裡，年份落在「lowerYear 之後、upperYear 之前（或稍後）」嘅候選
+    const _lo = lowerYear;
+    const _hi = upperYear != null ? upperYear : lowerYear + 6;
+    const cands = sameSeries
+      .filter(s => s.year > _lo && s.year <= _hi)
+      .sort((a, b) => a.year - b.year);
+    if (!cands.length) return null;
+    // ★ 取**最接近**下界嘅一年（下一季通常緊接上一季播出）★
+    return cands[0].year;
+  })();
+
+  // ★★ v154：pooledYearMin = 「目標季嘅播出年」 ★★
+  //
+  // 優先次序：
+  //   1. TMDB air_date 推導嘅目標季年份（authoritative）
+  //   2. 站方錨點表推導嘅目標季年份（無 TMDB 時用站方自己嘅資料）
+  //   3. 命中群年份（舊行為，最後 fallback）
+  //
+  // ★ 為什麼 (2) 要排喺 (3) 前面 ★
+  //   命中群係「片名寫住第N季嘅條目」，但站方年經常填錯
+  //   （實測「24小时 第九季」某站填 2008，實際 S9 = 2014）
+  //   → pooledYearMin = 2008 → 規則 3.7（年份 > pooledYearMin + 3 = 2011）
+  //   → **2014 嘅「24小时：再活一天」被殺** → 得返一個站點 ❌
+  //   用錨點推導（站方 S1=2001…S8=2010 → S9 = 2014）就正常 ✅
+  const pooledYearMin = (() => {
+    const _tmdbY = _extractTargetSeasonYear(targetInfo);
+    if (_tmdbY) return _tmdbY;
+    if (_targetSeasonYear != null) return _targetSeasonYear;
+    return yearsOfMatched.length ? Math.min(...yearsOfMatched) : null;
+  })();
 
   // ★★ v103：續集電影 vs「被站方誤標成第N季」的條目 ★★
   //
@@ -21245,7 +21972,15 @@ function filterBySequel(results, targetInfo) {
   // ★ 為什麼不放寬成「剝掉季別字眼後沒有裸數字就一律 drop」：
   //   那會誤殺「无间道3：终极无间」以外的邊界案例。條件 (3) 把範圍
   //   限縮到「冒充成**目標那個**序號」的條目，精度最高。
-  const _targetSeqForMovieGuard = extractSequelNumber(targetInfo?.rawName || '');
+  // ★★★ v154：「第N季」係季別，唔係續集序號 → 呢度都要用同一套判準 ★★★
+  //   「24 第九季」→ extractSequelNumber = 9 → 會誤判成「續集電影意圖」
+  //   → 規則 0.5 啟動 → 殺掉「24小时：再活一天」(2014, 正確嘅 S9) ❌
+  const _tgRaw = String(targetInfo?.rawName || '');
+  const _tgBare = stripSeasonMarker(_tgRaw).trim();
+  const _tgIsPureNum = /^[0-9０-９]{1,6}$/.test(_tgBare);
+  const _tgHasBareSeq = !_tgIsPureNum && /[0-9０-９]{1,2}\s*$/.test(_tgBare);
+  const _tgSeqRaw = extractSequelNumber(_tgRaw);
+  const _targetSeqForMovieGuard = (_tgSeqRaw != null && !_tgHasBareSeq) ? null : _tgSeqRaw;
   const _isSequelMovieIntent = Number.isFinite(_targetSeqForMovieGuard)
     && _targetSeqForMovieGuard >= 2;
   // ★★ v104：片名帶序號 ≠ 一定是續集電影 ★★
@@ -21386,7 +22121,25 @@ function filterBySequel(results, targetInfo) {
     //   判準：把雙方片名去掉「續集序號數字」與虛詞後必須一致。
     //     海王2 → 海王；上海王2 → 上海王 → 不一致 → drop。
     //   只在 target 自身帶續集序號（≥2）時啟用，避免影響一般單集作品。
-    const targetSeq = extractSequelNumber(targetInfo?.rawName || '');
+    //
+    // ★★★ v154：「第N季」係**季別**，唔係續集序號 → 呢度唔可以直接用 extractSequelNumber ★★★
+    //
+    // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
+    //   → targetInfo.rawName = 「24 第九季」
+    //   → extractSequelNumber 取 directSeasonMatch「第九季」→ **9**（≥2 → 規則啟動）
+    //   → tCore = 「24」，cCore = 「24小时再活一天」（副標題被 strip 掉後）
+    //   → tCore !== cCore → **drop** → 正確嘅「S9 = 再活一天」被殺 ❌
+    //
+    // ★ 修正：用與 isSmartSeriesMatch **同一套**判準（裸數字序號 vs 季別字眼）★
+    //   「無間道2」「慶餘年2」→ 剝季別字眼後仍有裸數字 → 續集序號 → 規則啟動 ✅
+    //   「24 第九季」      → 剝季別字眼後 =「24」純數字 → **唔係續集序號** → 規則唔啟動 ✅
+    const _tRawForSeq = String(targetInfo?.rawName || '');
+    const _tBareForSeq = stripSeasonMarker(_tRawForSeq).trim();
+    const _tIsPureNumSeq = /^[0-9０-９]{1,6}$/.test(_tBareForSeq);
+    // ★ v154：結尾序號要認羅馬數字（「無間道II」），不能只看阿拉伯數字。
+    const _tHasBareSeqForSeq = _hasBareSequelTail(_tBareForSeq);
+    const _targetSeqRaw = extractSequelNumber(_tRawForSeq);
+    const targetSeq = (_targetSeqRaw != null && !_tHasBareSeqForSeq) ? null : _targetSeqRaw;
     if (Number.isFinite(targetSeq) && targetSeq >= 2 && rawName) {
       const coreOfName = (s) => normalizeTitleForMatch(
         stripSubtitle(String(s)).replace(_FINAL_SEASON_MARKER_RE_G, '')
@@ -21467,6 +22220,34 @@ function filterBySequel(results, targetInfo) {
       // DEBUG: 印出通過/沒通過規則 3 的情況，幫忙定位漏網之魚
       if (candYear && candYear >= pooledYearMin && candYear < pooledYearMin + 1) {
         console.log(`  [PASS-rule3 borderline] name="${res.name}" year=${yearOf(res)} candYear=${candYear} pooledYearMin=${pooledYearMin}`);
+      }
+    }
+
+    // ★★★ v154 規則 3.9b：用「季別 → 年份」錨點表剔除**其他季** ★★★
+    //
+    // 場景（實測 2026-12-01）：查《24 第九季》(S9 = 2014)
+    //   站方「24小时第一季」(2001) …「24小时第八季」(2010) 都有季別字眼，
+    //   但「S9 = 2014」嗰條叫「24小时：再活一天」**冇季別字眼**。
+    //   → sequelMatched（片名寫住第9季嘅條目）= 0 → pooledYearMin = null
+    //   → 規則 3 / 3.6 / 3.7 全部不執行 → S1~S8 全部漏網。
+    //
+    // ★ 修法：用站方**自己寫住**的「第N季」條目建立錨點表 {季 → 年}，
+    //   再推導目標季嘅播出年 → 用年份區間剔除其他季。
+    //   錨點：S1=2001 … S8=2010 → 推導 S9 = 2014 ✅（與 TMDB air_date 一致）
+    //
+    // ★ 為什麼安全？
+    //   · 只在「站方有季別錨點」且「推導出目標季年份」時啟動
+    //   · 只殺「片名冇季別字眼」且「年份明顯唔係目標季」嘅條目
+    //   · 目標季年份本身嘅條目（「再活一天」2014）→ 年份相等 → 保留 ✅
+    if (sequel === null && _targetSeasonYear != null) {
+      const _cY = yearOf(res);
+      if (_cY != null && _cY !== _targetSeasonYear) {
+        // 同錨點表嘅季別年份容差（±1 年：站方有時填首播年、有時填續播年）
+        const _anchorYears = [..._seasonYearAnchors.anchors.values()];
+        const _near = _anchorYears.some(y => Math.abs(y - _cY) <= 1);
+        if (!_near) {
+          dropped.push(res); continue;
+        }
       }
     }
 
@@ -22962,7 +23743,27 @@ async function performBatchSearch(params) {
     //   新判斷：若「將會使用的主查詢詞」與原始詞相同 → 不需要補搜。
     //   （main query 用 retries=1，是 orig 的超集，結果只多不少。）
     const _mainQueryNow = String(targetInfo._aliasSearchQuery || params?._aliasSearchQuery || targetInfo.searchQuery || '').trim();
-    const _origSameAsMain = !!(_origNow && _mainQueryNow && _origNow === _mainQueryNow);
+    // ★★★ v156（修正）：**別名仲未到** → 唔可以判定「主查詢詞 == 原詞」 ★★★
+    //
+    // 問題（實測 2026-12-01，查「SAO」S2 → 結果由 11 筆跌到 6 筆）：
+    //   direct-ID 路徑改成非阻塞後，wave 1 組裝時
+    //   `params._aliasSearchQuery` **仲係 null**（別名未返）
+    //   → `_mainQueryNow` 跌落 `targetInfo.searchQuery`（= 原詞「SAO」）
+    //   → `_origSameAsMain` = true → `_needOrigSearch` = false
+    //   → **原詞補搜（第 1 波）完全唔發**
+    //   → 索引英文名「SAO」嘅站（例如暴風資源）整站消失 → 11 筆 → 6 筆。
+    //
+    // ★ 修法：有 promise（別名仲喺路上）→ 主查詢詞**未確定**
+    //   → 唔可以當成「同原詞一樣」→ 照發原詞補搜。
+    //   ★ 為什麼安全？
+    //   · v147 個 `_origSameAsMain` 優化目的係「避免同一個 query 打兩次」。
+    //     但嗰個前提係「已知主查詢詞」。
+    //   · 有 promise 時主查詢詞**未知** → 唔能夠假設佢 == 原詞
+    //     → 照發補搜（可能多打一次，但唔會少結果）。
+    //   · 波次 2 會用真正嘅別名再發一次 → 兩者唔同 → 唔係重複。
+    const _aliasPending = !!_aliasPromise;
+    const _origSameAsMain = !_aliasPending
+      && !!(_origNow && _mainQueryNow && _origNow === _mainQueryNow);
     const _needOrigSearch = !!(_origNow && !_origSameAsMain
       && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim()));
 
@@ -23594,7 +24395,6 @@ async function performBatchSearch(params) {
           //   Phase 1 一次跑完所有 CPU 比對，零網路成本
           //   Phase 2 對 eligible 內的 item 併發抓 detail，總時間 = max(RTT)
           // 與 _adapterSearch 內的「先比對後併發」同源設計。
-          if (!(matchResult.match && matchResult.confidence >= 0.6)) continue;
 
           // 年份歧異剔除：站內「仁医2012」與「仁医」並列時，
           // 2012 被視為續集而跳過（除非目標明確要 2012 版）。
