@@ -700,20 +700,6 @@ function _sitePerfPush(entry) {
 //   需要知道「目標集是該日期的第幾集」，才能在站方同日的多段中挑對。
 const _tmdbSeasonOrderCache = new Map();
 const _tmdbSeasonOrderInFlight = new Map();
-// ★★★ v155（效能）：**共用**的「整季 episodes payload」fetch ★★★
-//   key=`${tmdbId}|${season}` → { episodes: Array, ts }
-//
-//   問題（實測 2026-12-01）：兩個函式打**完全相同**嘅 URL：
-//     · getTMDBSeasonDateOrder        → /tv/{id}/season/{s}?language=zh-CN
-//     · getTMDBArcBoundariesBlocking  → /tv/{id}/season/{s}?language=zh-CN
-//   但佢哋用**兩個獨立 cache** → 互相唔知對方存在 → 同一季打兩次
-//   （實測多 1 個請求 / 180–290ms）。
-//
-//   ★ 修法：抽一個共用 fetcher（含 in-flight 去重）→ 同一季只打 1 次。
-//   ★ 純增益：兩邊原本拿到嘅 payload 完全相同（同 URL、同 header），
-//     只係由「打兩次」變成「打一次 + 共用」→ 解析結果不變。
-const _tmdbSeasonPayloadCache = new Map();
-const _tmdbSeasonPayloadInFlight = new Map();
 // ★ TMDb「期號 → 集號」對照（依 (baseName, season) 分組）。
 //   站方「第N期上/中/下」→ TMDb「Episode N (Part M)」需要這張表，
 //   否則只能假設「每期固定 2 段」（slot=(N-1)*2），遇到每期 3 段的
@@ -4878,70 +4864,7 @@ const CONFIG = {
   //   → 9 個失敗全部係**既有**問題（標點處理 + _stripFinaleMark shim），
   //     同 v110 baseline 完全一致 → 本次改動**零回歸**。
   //
-  // ★★★ v155（效能）：TMDb 請求去重 ★★★
-  //
-  // 【問題】實測（2026-12-01）：每次查詢打 **8 個** TMDb 請求，其中 3 個係重複：
-  //   ① /search/tv × 3  ← arc / season-order 明明已經有 id，仍然用「片名」重新搜
-  //   ② /tv/{id}/season/{s} × 2  ← 兩個函式打同一個 URL，但用兩個獨立 cache
-  //   結果：每次多付 350–700ms（TMDB 合計佔總延遲 50%+）
-  //
-  // 【修法 1】direct-ID 路徑把 id 寫進**共用** id cache
-  //   Rex 直接帶 id（`tmdb/tv/1973`）時，該 id **從來冇寫過**共用 cache
-  //   → arc / season-order 唔知個 id 喺手 → 各自去搜片名
-  //   → 現在寫入 → 兩條路徑直接命中 → 少 2 個請求
-  //   ★ 純增益：id 係 Rex 傳入嘅**權威值**（唔係搜名猜出嚟）
-  //     → 寫入後拎到嘅 id 完全相同 → 結果不變，只係快
-  //
-  // 【修法 2】抽共用 `_fetchTmdbSeasonEpisodes()`（含 in-flight 去重）
-  //   getTMDBSeasonDateOrder 同 getTMDBArcBoundariesBlocking 要同一份 payload
-  //   → 抽出去共用 → 同一季只打 1 個 HTTP
-  //   ★ 連「季不存在」（TMDB 404 → null）都 cache 咗
-  //     （鬼滅之刃 S3 實測 TMDB 只有 S1/S2 → season/3 回 404 → 原本打 2 次 404）
-  //
-  // 【實測結果】6 部劇集（24 S9 / 權力遊戲 S8 / 鬼滅之刃 S3 / 海賊王 S1 /
-  //   進擊的巨人 S4 / SAO S2）：
-  //   · TMDb 請求：48 → 30（少 37.5%），重複 URL 全部消失
-  //   · 搜尋結果：**8/8 部完全一致**（逐項 diff，零變化）
-  //   · regression.js：40 通過 / 9 失敗（同 baseline 完全一致 → 零回歸）
-  //
-  // ★★★ v156（效能）：direct-ID 路徑改成**非阻塞** ★★★
-  //
-  // 【問題】原本 `await _applyDirectTmdbAlias(...)` 會把 /translations 的
-  //   網路等待（實測 **543ms**，最慢 >1s）**串行擋在站方搜尋前面**
-  //   → 站方請求完全沒機會與 TMDb 同時跑 → 總延遲 = TMDb + 站方。
-  //
-  // 【修法】改成 `_startDirectTmdbAliasAsync()`（不 await），
-  //   別名結果經 promise 帶落 performBatchSearch → 第 2 波（主查詢詞＝別名）
-  //   照樣發出 → 總延遲 = max(TMDb, 站方)。
-  //   （論證同 v125.5 對 tryExpandWithTMDBAliases 做嘅完全一樣。）
-  //
-  // 【跟住要修嘅三個連鎖問題】（全部係非阻塞化帶出嚟嘅）
-  //   ① _tmdbAliasSearchQuery 原本喺 _applyDirectTmdbAlias **內部**同步設 true
-  //      → 非阻塞後設 flag 嘅時機搬到 promise 的 .then()
-  //      → loadResource 嘅 tryExpand 分支**同時**發出
-  //      → direct-ID 同 tryExpand 兩條路徑並行 → TMDb 請求 5 → **26**
-  //      → 修法：同步設 flag。
-  //   ② _prewarmTmdbAliases 見到「cache 未有」→ 照發 → 對 search 結果逐個 id
-  //      探 /translations → 多打 19 個請求
-  //      → 修法：direct-ID 已啟動時跳過預熱（direct-ID 本身就會寫同一份 cache）。
-  //   ③ arc 預取（_prefetchTmdbArcBoundaries）喺 direct-ID 背景 promise
-  //      完成前啟動 → 查共用 id cache 唔到 → arc 自己去 /search/tv 搵返 id
-  //      → 多打 2 個請求
-  //      → 修法：id 係 Rex 傳入嘅**權威值** → **即刻**寫入共用 id cache。
-  //   ④ ★ 最陰險嗰個 ★：wave 1 組裝時 `params._aliasSearchQuery` 仲係 null
-  //      → `_mainQueryNow` 跌落 `targetInfo.searchQuery`（＝原詞）
-  //      → `_origSameAsMain` = true → **原詞補搜（第 1 波）完全唔發**
-  //      → 索引原詞嘅站整站消失（實測「SAO」S2：11 筆 → 6 筆）
-  //      → 修法：有 promise（別名仲喺路上）→ 主查詢詞未確定 → 唔可以當
-  //        「同原詞一樣」→ 照發原詞補搜。
-  //
-  // 【實測結果】11 部（24 S9 / 權力遊戲 S8 / 鬼滅之刃 S3 / 海賊王 S1 /
-  //   進擊的巨人 S4 / SAO S2 / 咒術迴戰 S1 / 鬼滅之刃無限城篇 S1 /
-  //   無間道 / 無間道2 / John Wick 4）：
-  //   · TMDb 請求：每部 5 → **4** 個（-20%，確定性下降）
-  //   · 搜尋結果：**11/11 部完全一致**（逐項 diff，零變化）
-  //   · regression.js：40 通過 / 9 失敗（同 baseline 完全一致 → 零回歸）
-  WIDGET_VERSION: 156,
+  WIDGET_VERSION: 154,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5324,7 +5247,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.9.0",
+  version: "2.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -9567,72 +9490,6 @@ async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, ma
 }
 
 /**
- * ★★★ v155（效能）：**共用**的 TMDb 整季 episodes payload fetch ★★★
- *
- * 背景（實測 2026-12-01）：以下兩個函式需要**同一份**資料，
- * 但各自打一次 HTTP（同一個 URL、同一個 header）：
- *   · getTMDBSeasonDateOrder        → /tv/{id}/season/{s}?language=zh-CN
- *   · getTMDBArcBoundariesBlocking  → /tv/{id}/season/{s}?language=zh-CN
- * 兩者用**兩個獨立 cache** → 每次查詢多打 1 個請求（180–290ms）。
- *
- * 本函式提供「打一次、兩邊共用」嘅 payload（含 in-flight 去重，
- * 所以即使兩邊**同時**發起，都只會有 1 個 HTTP 請求）。
- *
- * @param {number} tmdbId  已解析好的 TMDb id
- * @param {number} season  季號
- * @returns {Promise<Array|null>} episodes 陣列（失敗回 null）
- */
-async function _fetchTmdbSeasonEpisodes(tmdbId, season) {
-  try {
-    const id = Number(tmdbId);
-    const sNum = Number(season);
-    if (!Number.isFinite(id) || id <= 0) return null;
-    if (!Number.isFinite(sNum) || sNum < 1) return null;
-    if (!CONFIG.TMDB?.API_KEY) return null;
-    const cacheKey = `${id}|${sNum}`;
-
-    // 1. cache 命中
-    //    ★ 注意：連「季不存在」（TMDB 回 404 → episodes=null）都要 cache 命中。
-    //      鬼滅之刃 S3 實測：TMDB 只有 S1/S2（本作拆成 Part）→ season/3 回 404。
-    //      若 null 唔 cache → arc 路徑 + season-order 路徑各打一次 404
-    //      → 同一季多打 1 個請求。cache 咗 null 就只打 1 次。
-    const cached = _tmdbSeasonPayloadCache.get(cacheKey);
-    if (cached && ('episodes' in cached)) {
-      return Array.isArray(cached.episodes) ? cached.episodes : null;
-    }
-
-    // 2. in-flight 去重（兩條路徑同時發起 → 只打 1 個 HTTP）
-    let inflight = _tmdbSeasonPayloadInFlight.get(cacheKey);
-    if (!inflight) {
-      inflight = (async () => {
-        try {
-          const url = `https://api.themoviedb.org/3/tv/${id}/season/${sNum}` +
-            `?api_key=${encodeURIComponent(CONFIG.TMDB.API_KEY)}` +
-            `&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`;
-          const resp = await Widget.http.get(url, {
-            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-            headers: { 'Accept': 'application/json' }
-          }).then(_unwrapHttpResponse).catch(() => null);
-          const eps = Array.isArray(resp?.episodes) ? resp.episodes : null;
-          if (!eps || eps.length === 0) {
-            _tmdbSeasonPayloadCache.set(cacheKey, { episodes: null, ts: Date.now() });
-            return null;
-          }
-          _tmdbSeasonPayloadCache.set(cacheKey, { episodes: eps, ts: Date.now() });
-          return eps;
-        } catch {
-          return null;
-        } finally {
-          _tmdbSeasonPayloadInFlight.delete(cacheKey);
-        }
-      })();
-      _tmdbSeasonPayloadInFlight.set(cacheKey, inflight);
-    }
-    return await inflight;
-  } catch { return null; }
-}
-
-/**
  * 取 TMDb 整季的「日期 → 該日集序」對照表。
  *
  * 為什麼需要（實測《一飯封神》TMDb id=296217）：
@@ -9673,22 +9530,12 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
           `&query=${encodeURIComponent(base)}` +
           `&language=${encodeURIComponent(lang)}`;
         let tmdbId = null;
-        // ★★★ v155（效能）：先讀**共用 id cache** ★★★
-        //   直徑 id（`${base}|${tmdbType}`）已經喺手時 → 0 個搜尋請求。
-        //   ★ key 同 _resolveTmdbIdForArc 一致（baseName + type）→ 兩條路徑互通。
-        //   ★ 只係「已知 id」嘅情況先跳過搜尋；查唔到就照舊搜 → 行為不變。
         try {
-          const _idHit = _tmdbIdResolveCache.get(`${base}|${tmdbType}`);
-          if (_idHit && _idHit.id) tmdbId = _idHit.id;
-        } catch {}
-        try {
-          if (!tmdbId) {
-            const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
-              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-              headers: { 'Accept': 'application/json' }
-            }).then(_unwrapHttpResponse).catch(() => null);
-            if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
-          }
+          const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
+            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+            headers: { 'Accept': 'application/json' }
+          }).then(_unwrapHttpResponse).catch(() => null);
+          if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
           if (!tmdbId) {
             const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
               timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
@@ -9704,22 +9551,13 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
         const listUrl = `https://api.themoviedb.org/3/tv/${tmdbId}/season/${sNum}` +
           `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`;
         let listData = null;
-        // ★★★ v155（效能）：改用**共用**嘅 season payload fetcher ★★★
-        //   arc 路徑同呢條路徑要同一份 payload → 抽出去共用（含 in-flight 去重）
-        //   → 同一季只打 1 個 HTTP（原本打 2 個）。
         try {
-          const epsShared = await _fetchTmdbSeasonEpisodes(tmdbId, sNum);
-          if (epsShared) listData = { episodes: epsShared };
+          const listResp = await Widget.http.get(listUrl, {
+            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+            headers: { 'Accept': 'application/json' }
+          });
+          listData = _unwrapHttpResponse(listResp);
         } catch {}
-        if (!listData) {
-          try {
-            const listResp = await Widget.http.get(listUrl, {
-              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-              headers: { 'Accept': 'application/json' }
-            });
-            listData = _unwrapHttpResponse(listResp);
-          } catch {}
-        }
         const eps = Array.isArray(listData?.episodes) ? listData.episodes : null;
         if (!eps || eps.length === 0) {
           _tmdbSeasonOrderCache.set(cacheKey, { data: null, ts: Date.now() });
@@ -10217,22 +10055,13 @@ async function getTMDBArcBoundariesBlocking(baseName, type, season, maxWaitMs = 
         const listUrl = `https://api.themoviedb.org/3/tv/${tmdbId}/season/${sNum}` +
           `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`;
         let listData = null;
-        // ★★★ v155（效能）：改用**共用**嘅 season payload fetcher ★★★
-        //   同 getTMDBSeasonDateOrder 共用一份（含 in-flight 去重）
-        //   → 同一季只打 1 個 HTTP（原本打 2 個）。
         try {
-          const epsShared = await _fetchTmdbSeasonEpisodes(tmdbId, sNum);
-          if (epsShared) listData = { episodes: epsShared };
+          const listResp = await Widget.http.get(listUrl, {
+            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+            headers: { 'Accept': 'application/json' }
+          });
+          listData = _unwrapHttpResponse(listResp);
         } catch {}
-        if (!listData) {
-          try {
-            const listResp = await Widget.http.get(listUrl, {
-              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-              headers: { 'Accept': 'application/json' }
-            });
-            listData = _unwrapHttpResponse(listResp);
-          } catch {}
-        }
         const eps = Array.isArray(listData?.episodes) ? listData.episodes : null;
         if (!eps || eps.length === 0) {
           _tmdbArcBoundariesCache.set(cacheKey, { data: null, ts: Date.now() });
@@ -18949,35 +18778,7 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   const baseName = String(targetInfo.baseName || '').trim();
   const cacheKey = _tmdbAliasKey(baseName, type);
   targetInfo._tmdbAliasSearchQuery = true;  // 禁止下游再跑 /search
-
-  // ★★★ v155（效能）：把 direct-ID 嘅 TMDb id 寫進**共用 id cache** ★★★
-  //
-  // 問題（實測 2026-12-01）：Rex 直接帶 id（如 tmdb/tv/1973）時，
-  //   arc 路徑（_resolveTmdbIdForArc）同 season-order 路徑
-  //   （getTMDBSeasonDateOrder）**唔知道**個 id 已經喺手，
-  //   → 各自去 /search/tv?query=<片名>（zh-CN + zh-TW）重新搜返 id
-  //   → 每次多 2 個 HTTP 請求（實測 350–700ms）
-  //
-  // ★ 為什麼 direct-ID 路徑要特別寫？
-  //   共用 cache 原本只由**別名擴充路徑**（tryExpandWithTMDBAliases）寫入。
-  //   而 direct-ID 路徑係「Rex 已經俾咗 id」→ 根本唔會經過別名擴充
-  //   → cache 永遠係空 → arc / season-order 每次都要重新搜名。
-  //
-  // ★ 為什麼安全（純增益、零行為變更）？
-  //   · id 係 Rex 傳入嘅**權威值**，唔係「搜名猜出嚟」
-  //   → 寫入後 arc / season-order 拎到嘅 id **完全相同**
-  //   → 佢哋原本搜名會得到同一個 id（同一 query、同一語言）
-  //   → 只是由「多打 2 次 HTTP」變成「讀 cache」→ 結果不變，只係快。
-  //   · 只做「寫 cache」，唔改任何判斷邏輯。
-  //
-  // ★ baseName 要同 arc / season-order 用嘅 key 一致：
-  //   arc 用 `targetInfo.baseName`（=_resolveTmdbIdForArc 的 base 參數）
-  //   season-order 用 `targetInfo.baseName`
-  //   → 所以用 baseName + type 做 key（同別名路徑 line 2762 一致）。
-  try {
-    const _idKey = `${baseName}|${resolvedType || type}`;
-    _tmdbIdResolveCache.set(_idKey, { id: Number(tmdbId), ts: Date.now() });
-  } catch {}  // ★★★ v149.2：主別名選擇 —— 優先「**裸片名**」，跳過續集 / 副標題 ★★★
+  // ★★★ v149.2：主別名選擇 —— 優先「**裸片名**」，跳過續集 / 副標題 ★★★
   //
   // 症狀（實測 2026-12-01）：查「神鬼奇航」(tmdb=22, 2003 第一部)
   //   → /translations(movie/22) 只有三個**含副標題**的標題：
@@ -19585,78 +19386,10 @@ async function loadResource(params, onStreamResult = null) {
   //   這是唯一能同時消除 /search 延遲、且提升別名精度的路徑。
   const _directTmdbId = _extractDetailTmdbId(params, _metaId);
   if (_directTmdbId) {
-    // ★★★ v156（效能）：改成**非阻塞** ★★★
-    //
-    // 問題（實測 2026-12-01）：原本 `await _applyDirectTmdbAlias(...)` 會把
-    //   /translations 的網路等待（實測 **543ms**，最慢可 >1s）**串行擋在
-    //   站方搜尋前面** → 站方請求根本沒機會與 TMDb 同時跑。
-    //
-    // ★ 為什麼可以非阻塞？
-    //   /translations 的作用只是「多給一個查詢字串」（跨區別名）給站方。
-    //   原始詞**完全不依賴** TMDb 結果（索引繁體的站用它，索引簡體的站用別名）
-    //   → 兩者沒有先後依賴 → 可同時進行。
-    //   （呢個論證同 v125.5 對 tryExpandWithTMDBAliases 做嘅完全一樣。）
-    //
-    // ★ 輸出不變：
-    //   別名最終仍然會套用到 searchQuery → 第 2 波（主查詢詞＝別名）照樣發出
-    //   → 送給站方的 query 集合、合併順序、比對閘門全部不動。
-    //   唯一差別係「幾時發出」：由「等完 TMDb 先發」改成「TMDb 一返就發」。
-    //
-    // ★ 失敗處理：失敗 → alias 為 null → 走原始詞 → 同現況完全一致。
     try {
       const __t0 = Date.now();
-      // ★★★ v156：id 已經喺手（Rex 直接俾嘅權威值）→ **即刻**寫入共用 id cache ★★★
-      //
-      // 問題（唔修的話 TMDb 請求會由 5 變 6）：
-      //   下面 line 19691 嘅 arc 預取（`_prefetchTmdbArcBoundaries`）會即刻啟動
-      //   → 內部 `_resolveTmdbIdForArc` 查共用 id cache → **仲係空**
-      //     （因為 direct-ID 嘅 cache 寫入仲喺 background promise 內）
-      //   → arc 路徑只好自己去 /search/tv?query=<片名>（zh-CN + zh-TW）搵返 id
-      //   → 多打 2 個請求。
-      //
-      // ★ 修法：id 係 Rex 傳入嘅**權威值**（唔需要等 /translations 先知）
-      //   → 即刻寫入共用 cache → arc / season-order 直接命中 → 0 個搜尋請求。
-      //
-      // ★ 為什麼安全？
-      //   寫入嘅 id 同 /translations 之後會確認嘅 id **完全相同**
-      //   （direct-ID 路徑就係用呢個 id 去查 /translations）
-      //   → arc 攞到嘅 id 一樣 → arc 資料不變 → 結果不變。
-      //   （v155 嘅 id 寫入喺 _applyDirectTmdbAlias 內、同樣係權威值，
-      //     只係時機由「await 之後」提前到「同步」。）
-      try {
-        _tmdbIdResolveCache.set(
-          `${String(targetInfo.baseName || '').trim()}|${type === 'movie' ? 'movie' : 'tv'}`,
-          { id: Number(_directTmdbId), ts: Date.now() }
-        );
-      } catch (e) { /* cache 寫入失敗唔影響主流程 */ }
-      const __p = _startDirectTmdbAliasAsync(targetInfo, _directTmdbId, type)
-        .then(r => { _perf.directTmdbMs = Date.now() - __t0; return r; })
-        .catch(e => {
-          _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
-          console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
-          return null;
-        });
-      // ★ 掛在 targetInfo 上 → 下方 _searchParams 會帶落 performBatchSearch
-      //   → 第 2 波（主查詢詞）會喺 alias 準備好之後才發。
-      targetInfo._tmdbAliasPromise = __p;
-      // ★★★ v156（關鍵）：**同步**標記「本次已跑過 TMDb」 ★★★
-      //
-      // 問題（實測 2026-12-01，唔修的話 TMDb 請求由 5 暴增到 27）：
-      //   下面 line 19696 的條件是
-      //     `if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery)`
-      //   而 `_tmdbAliasSearchQuery` 原本係喺 _applyDirectTmdbAlias() **內部**
-      //   同步設 true。改成非阻塞後，設 flag 的時機搬到 promise 的 .then()
-      //   → line 19696 執行時 flag **仲係 false** → **tryExpand 路徑同時發出**
-      //   → direct-ID（/translations）同 tryExpand（/search + 多筆 /translations）
-      //     **兩條路徑並行跑** → 實測多打咗 19 個 /translations（19 個唔同 id）。
-      //
-      // ★ 修法：呢度**同步**設 true → line 19696 直接跳過 tryExpand
-      //   → 只有 direct-ID 一條路徑 → TMDb 請求維持 5 個。
-      //
-      // ★ 為什麼安全？
-      //   direct-ID 路徑**一定會**做同樣嘅事（只係延遲到 promise 完成）
-      //   → 標記「已跑過」語意完全正確 → 下游唔會重跑整段 TMDb 流程。
-      targetInfo._tmdbAliasSearchQuery = true;
+      await _applyDirectTmdbAlias(targetInfo, _directTmdbId, type);
+      _perf.directTmdbMs = Date.now() - __t0;
     } catch (e) {
       _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
       console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
@@ -19688,26 +19421,7 @@ async function loadResource(params, onStreamResult = null) {
   //   performSmartSearch / performBatchSearch 的獨立路徑），
   //   不保證一定經過 loadDetail → 每個入口都放一次最保險。
   try {
-    // ★★★ v156（關鍵修正）：**direct-ID 路徑唔好再預熱** ★★★
-    //
-    // 問題（實測 2026-12-01，唔修的話 TMDb 請求由 5 暴增到 26）：
-    //   v155 之所以只有 5 個請求，係因為 `await _applyDirectTmdbAlias(...)`
-    //   **先**跑完 → 直接寫咗 alias cache（cacheKey = _tmdbAliasKey(baseName, type)）
-    //   → 跟著呢度嘅 _prewarmTmdbAliases 見到「cache 已有」→ **跳過**。
-    //
-    //   改成非阻塞之後，direct-ID 嘅 alias 仲喺背景跑 →
-    //   呢度嘅預熱見到「cache 未有、亦未 in-flight」→ **照發**
-    //   → _fetchTMDBAliasesAsync → 對 search 結果逐個 id 探 translations
-    //   → 實測多打 19 個 /translations（19 個唔同 id）→ TMDb 請求 5 → 26。
-    //
-    // ★ 修法：direct-ID 已啟動時**跳過預熱**。
-    //   · direct-ID 路徑本身就會拉 /translations 並寫入同一份 cache
-    //   → 預熱做嘅嘢完全重複 → 跳過係純增益
-    //   · 唔影響結果：預熱嘅目的只係「令下次快啲」，而 direct-ID 呢次
-    //     已經有 alias → 下次一樣係 cache 命中
-    if (!_directTmdbId) {
-      _prewarmTmdbAliases(_stripSeasonSuffix(String(targetInfo.baseName || '').trim()), type);
-    }
+    _prewarmTmdbAliases(_stripSeasonSuffix(String(targetInfo.baseName || '').trim()), type);
   } catch (e) { /* 預熱失敗不影響搜尋 */ }
   // ★ Zen 式季數接收：params.season 優先（純數字/S2/Season 2/中文數字），
   //   片名次之，保證永遠有效數字。舊寫法見 resolveRexSeason 註解。
@@ -21410,58 +21124,6 @@ function _startTmdbAliasExpandAsync(targetInfo, type) {
         // 為什麼？下游（performBatchSearch）會 rebuild 一份自己的 targetInfo
         //   → 它看不到上游 targetInfo 上寫的 _aliasSearchQuery。
         // → 把結果放在 promise 的 resolve 值裡 → 下游 await 後直接取用。
-        return {
-          aliasSearchQuery: targetInfo._aliasSearchQuery || null,
-          aliasCandidates: Array.isArray(targetInfo._aliasCandidates)
-            ? [...targetInfo._aliasCandidates] : null,
-          aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
-            ? [...targetInfo._aliasOwnCandidates] : null,
-          altBaseNames: Array.isArray(targetInfo._altBaseNames)
-            ? [...targetInfo._altBaseNames] : null,
-          originalSearchQuery: targetInfo._originalSearchQuery || null,
-        };
-      });
-  } catch (e) {
-    targetInfo._tmdbAliasSearchQuery = true;
-    return Promise.resolve(null);
-  }
-}
-
-/**
- * ★★★ v156（效能）：**非阻塞**啟動 direct-ID 別名解析 ★★★
- *
- * 【為什麼需要】
- *   direct-ID 路徑原本是 `await _applyDirectTmdbAlias(...)` →
- *   /translations 的網路等待（實測 543ms，最慢 >1s）**串行擋在站方搜尋前面**。
- *   → 站方請求完全沒機會與 TMDb 同時跑 → 總延遲 = TMDb + 站方。
- *
- * 【本函式的行為】
- *   立即回傳 Promise（**不 await**）→ 呼叫端繼續往下做站方搜尋準備；
- *   等 alias 準備好，performBatchSearch 的第 2 波才發主查詢詞。
- *   → 總延遲 = max(TMDb, 站方) 而非 TMDb + 站方。
- *
- * ★ 與 `_startTmdbAliasExpandAsync` 的差別：
- *   · 那個走 tryExpandWithTMDBAliases（title-based /search 路徑）
- *   · 這個走 _applyDirectTmdbAlias（/translations 路徑，id 已知 → 別名更準）
- *   兩者回傳**同一種結構** → 下游（performBatchSearch 第 2 波）無需分辨。
- *
- * ★ 安全：
- *   - 失敗 → catch → 回 null → 下游維持原詞 → 與現況一致。
- *   - `_tmdbAliasSearchQuery` 仍然標記 → 下游不會重跑整段 TMDb 流程。
- *   - 純**時序**改變：query 集合、合併順序、比對閘門全部不動 → 輸出相同。
- */
-function _startDirectTmdbAliasAsync(targetInfo, tmdbId, type) {
-  try {
-    return Promise.resolve()
-      .then(() => _applyDirectTmdbAlias(targetInfo, tmdbId, type))
-      .catch(e => {
-        console.log(`[TMDB-direct] THREW: ${e?.message || e}`);
-        return false;
-      })
-      .then(() => {
-        // ★ 標記「本次已跑過 TMDb」→ 下游不會再跑一次別名擴充。
-        targetInfo._tmdbAliasSearchQuery = true;
-        // ★ 把結果一併回傳（下游 rebuild 自己嘅 targetInfo → 睇唔到上游寫嘅值）
         return {
           aliasSearchQuery: targetInfo._aliasSearchQuery || null,
           aliasCandidates: Array.isArray(targetInfo._aliasCandidates)
@@ -23743,27 +23405,7 @@ async function performBatchSearch(params) {
     //   新判斷：若「將會使用的主查詢詞」與原始詞相同 → 不需要補搜。
     //   （main query 用 retries=1，是 orig 的超集，結果只多不少。）
     const _mainQueryNow = String(targetInfo._aliasSearchQuery || params?._aliasSearchQuery || targetInfo.searchQuery || '').trim();
-    // ★★★ v156（修正）：**別名仲未到** → 唔可以判定「主查詢詞 == 原詞」 ★★★
-    //
-    // 問題（實測 2026-12-01，查「SAO」S2 → 結果由 11 筆跌到 6 筆）：
-    //   direct-ID 路徑改成非阻塞後，wave 1 組裝時
-    //   `params._aliasSearchQuery` **仲係 null**（別名未返）
-    //   → `_mainQueryNow` 跌落 `targetInfo.searchQuery`（= 原詞「SAO」）
-    //   → `_origSameAsMain` = true → `_needOrigSearch` = false
-    //   → **原詞補搜（第 1 波）完全唔發**
-    //   → 索引英文名「SAO」嘅站（例如暴風資源）整站消失 → 11 筆 → 6 筆。
-    //
-    // ★ 修法：有 promise（別名仲喺路上）→ 主查詢詞**未確定**
-    //   → 唔可以當成「同原詞一樣」→ 照發原詞補搜。
-    //   ★ 為什麼安全？
-    //   · v147 個 `_origSameAsMain` 優化目的係「避免同一個 query 打兩次」。
-    //     但嗰個前提係「已知主查詢詞」。
-    //   · 有 promise 時主查詢詞**未知** → 唔能夠假設佢 == 原詞
-    //     → 照發補搜（可能多打一次，但唔會少結果）。
-    //   · 波次 2 會用真正嘅別名再發一次 → 兩者唔同 → 唔係重複。
-    const _aliasPending = !!_aliasPromise;
-    const _origSameAsMain = !_aliasPending
-      && !!(_origNow && _mainQueryNow && _origNow === _mainQueryNow);
+    const _origSameAsMain = !!(_origNow && _mainQueryNow && _origNow === _mainQueryNow);
     const _needOrigSearch = !!(_origNow && !_origSameAsMain
       && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim()));
 
