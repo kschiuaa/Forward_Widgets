@@ -4817,7 +4817,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 153,
+  WIDGET_VERSION: 154,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5200,7 +5200,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.7.0",
+  version: "3.0.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -18676,13 +18676,51 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     if (/[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩI V X]+\s*$/.test(x)) return true;
     return false;
   };
+  // ★★★ v154：只剝「副標題」，唔剝「裸片名 + 序號」 ★★★
+  //
+  // 症狀（實測 2026-12-02，查「Iron Man 3」tmdb=68721）：
+  //   → translations(movie/68721) = 钢铁侠3 | 鋼鐵人3 | 鐵甲奇俠 3
+  //   → _stripSeriesNumberFromTitle('钢铁侠3') = **「钢铁侠」**（把序號剝走）
+  //   → _bareFirst = 「钢铁侠」→ 排喺所有候選**之前** → 成為主別名
+  //   → 站方搜「钢铁侠」→ 回傳《钢鐵俠》**第一部**嘅資源
+  //   → 使用者揀《Iron Man 3》(68721) 卻攞到《Iron Man 1》嘅片 → **錯片**
+  //
+  // ★ 為什麼 v149.2 嘅做法對「鋼鐵俠3」錯？
+  //   v149.2 嘅原意係處理「加勒比海盗1：黑珍珠号的诅咒」
+  //   → 目標係**刪走副標題**（「：黑珍珠号的诅咒」），保留「加勒比海盗」
+  //   → 但「鋼鐵俠3」**冇副標題**，序號本身就係作品識別碼
+  //     （《鋼鐵俠3》同《鋼鐵俠》係兩部獨立電影）
+  //   → 一律剝序號 → 兩部片合併成一部 → 錯片
+  //
+  // ★ 修法（判準）：**原標題是否帶「：」之類的副標題分隔符**
+  //   有副標題（「加勒比海盗1：黑珍珠号的诅咒」）→ 剝副標題 ✅
+  //     → 但**同時保留序號**：「加勒比海盗1」← 站方有時索引呢個名
+  //   冇副標題（「钢铁侠3」「鋼鐵人3」「鐵甲奇俠 3」）→ **唔剝** ✅
+  //     → 呢個名本身就係該片嘅官方名 → 保留原樣
+  //
+  // ★ 對 v149.2 原案例（「加勒比海盜」首部）嘅影響：
+  //   translations(movie/22) = 加勒比海盗1：黑珍珠号的诅咒 / 神鬼奇航：鬼盜船魔咒 / 魔盜王決戰鬼盜船
+  //   → 「加勒比海盗1：黑珍珠号的诅咒」有副標題 → 剝成「加勒比海盗1」
+  //     → 但站方索引嘅係「加勒比海盗」（冇序號）→ 仍要用 _stripSeriesNumberFromTitle
+  //   → 所以：**有副標題**時照舊用 _stripSeriesNumberFromTitle（連序號一齊剝），
+  //     另外**額外**保留一個「只刪副標題、留住序號」嘅版本做候補。
+  //   → 「神鬼奇航：鬼盜船魔咒」冇序號 → 唔剝（維持 v149.2 行為）✅
   const _directBare = [];
   for (const t of allTitles) {
     const orig = String(t || '').trim();
     if (!orig || !_hasSeqNo(orig)) continue;      // ★ 冇序號 → 唔剝
+    // ★ v154：冇副標題 → 序號就係作品識別碼 → **唔剝**
+    //   「钢铁侠3」「鋼鐵人3」「鐵甲奇俠 3」→ 保留原樣
+    const _hasSubtitle = /[:：]/.test(orig);
+    if (!_hasSubtitle) continue;
     try {
       const b = _stripSeriesNumberFromTitle(orig);
       if (b && b !== orig && !_directBare.includes(b)) _directBare.push(b);
+    } catch {}
+    // ★ 只刪副標題、留住序號嘅版本（「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗1」）
+    try {
+      const b2 = orig.replace(/\s*[:：].*$/, '').trim();
+      if (b2 && b2 !== orig && !_directBare.includes(b2)) _directBare.push(b2);
     } catch {}
   }
   // ★ 裸片名優先（站方通常索引裸片名），再退而用其他地區標題
