@@ -632,6 +632,13 @@ const _tmdbOwnAliasMap = new Map();
 //     2006 版（水行侠）與 2018 版（海王）的 HK 名）
 //   → 必須排在主候選之後，只在主候選全部搜不到時才依序試。
 const _tmdbSiblingAliasMap = new Map();
+// ★★★ v149：v149 改選命中條目時，**舊命中條目**的地區標題要一併保留 ★★★
+//   用途：v149 會把主命中換成「官方地區命名**含查詢詞原文**」的條目
+//   （實測「權力遊戲」：從 tv/224916 換到 tv/1399）。
+//   換完之後新條目的地區標題是對的（「權力的游戏」），
+//   但舊條目的標題（「权力游戏」）也可能正是站方在用的名 → 不能丟 → 只增不減。
+let _v149OldHitTitles = [];
+let _v149OldHitId = null;
 // ★ TMDb 單集播出日期 cache：key=`${base}|${season}|${ep}|${type}` → YYYYMMDD 整數或 null。
 //   用途見 getTMDBEpisodeAirDateBlocking：綜藝日期集名（20260115）只能靠
 //   TMDb E4 的 air_date 反查站方日期，位置硬對（第 N 個播出日 = E N）是錯的。
@@ -2561,14 +2568,128 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   }
 
   // 一般路徑：若前面已找到字面完全命中就直接用它，避免多打 translations。
-  const hit = _exactShortcutHit || _pickBestTmdbHit(primaryPool, qRaw, type);
+  let hit = _exactShortcutHit || _pickBestTmdbHit(primaryPool, qRaw, type);
   if (!hit) {
     console.log(`[TMDB-diag] 無可靠命中，放棄別名橋接`);
     return;
   }
-  const tmdbId = hit.id;
+  let tmdbId = hit.id;
   const hitDisplay = hit.name || hit.title || hit.original_name || hit.original_title;
   console.log(`[TMDB-diag] hit: "${hitDisplay}" id=${tmdbId}`);
+
+  // ★★ v124：hit 可能是跨型別條目 → translations 要打對型別的 endpoint。
+  //   movie/990326 與 tv/990326 是不同的資源 → 打錯會 404 → 拿不到標題。
+  // ★ v149：這裡**提前宣告**（原本宣告在下方）→ 因為下面的 v149 修正需要用它。
+  //   用 let 因為 v149 改選命中條目後要重算。
+  let hitType = (hit.media_type === 'movie' || hit.media_type === 'tv')
+    ? hit.media_type
+    : tmdbType;
+
+  // ★★★ v149（修正 C）：**查詢詞原文**是某條目的官方地區命名 → 改選那條 ★★★
+  //
+  // 症狀（實測 2026-12-01）：查「權力遊戲」（台譯《冰與火之歌：權力遊戲》）
+  //   → TMDb /search/tv 的候選池含 **tv/1399**（HK 官方命名 =「權力遊戲」= 查詢詞原文）
+  //     與 tv/224916（另一部片，CN 命名 =「权力游戏」= 查詢詞的**簡體**）
+  //   → _pickBestTmdbHit 選了 224916：因為「权力游戏」剛好是查詢詞的**簡體**
+  //     → 字面分 1.000 滿分 → 勝出。
+  //   → 但站方索引的是「**权力的游戏**」（tv/1399 的 CN 命名，有「的」）
+  //     → 搜「权力游戏」→ 0 筆 → 少 10 筆。
+  //
+  // ★ 為什麼要用「查詢詞**原文**」而不是簡體變體？
+  //   「權力遊戲」是**台灣/香港用戶輸入的**那個名字 → 站方很可能就用它
+  //   （或它的同地區變體）索引 → 所以**原文精確命中官方命名**是最強訊號。
+  //   簡體變體則不可靠（多個條目都可能叫「权力游戏」）。
+  //
+  // ★ 為什麼安全（只改偏好，不會令資源變少）：
+  //   - 舊命中條目的地區標題**保留**在別名池 → 兩個名都會被試。
+  //   - 找不到含原文的條目 → 完全維持原行為。
+  //   - 命中條目**必然**是「查詢詞的官方地區命名」→ 不會是另一部作品。
+  {
+    const _qExact = String(qRaw || '').trim();
+    const _qExactNorm = _qExact ? normalizeForMatching(_qExact) : '';
+    if (_qExactNorm) {
+      // ★ 只在「候選池」裡找（不另打 search）→ 不增加請求數
+      // ★★ v149.1：**包含原本的命中條目** ★★
+      //   原命中 movie/124905「哥斯拉」(CN) / 「哥吉拉」(TW) 本身就係正解，
+      //   但它被 `r.id !== tmdbId` 濾掉 → 只剩其他條目可比 → 揀錯。
+      const _pool = (primaryPool || []).filter(r => r && r.id != null);
+      if (_pool.length) {
+        const _titlesAll = await Promise.all(_pool.map(r => {
+          const t2 = (r.media_type === 'movie' || r.media_type === 'tv')
+            ? r.media_type : hitType;
+          return _fetchTmdbRegionTitles(r.id, t2).catch(() => []);
+        }));
+        // ★★★ v149.1：收集**全部**含查詢詞原文的候選 → 挑**最相關**的那個 ★★★
+        //
+        // 症狀（實測 2026-12-01）：查「哥吉拉」
+        //   → 含「哥吉拉」官方命名的條目有多個：
+        //     movie/124905 「哥吉拉」(TW) / 哥斯拉(CN)   ← ★**2014 正傳**（站方用呢個）
+        //     movie/421467 「哥吉拉」(TW) / 哥斯拉之怪獸王復活(CN) ← **另一部片**
+        //     movie/1381071「哥吉拉-0.0」  movie/315011「正宗哥吉拉」…
+        //   → 舊寫法取「**第一個**」→ 揀咗 421467（怪獸王復活）
+        //     → 別名變成「哥斯拉之怪兽王復活」→ 站方索引「哥斯拉」→ 0 筆 → 倒退。
+        //
+        // ★ 修法：改用與 _pickBestTmdbHit 相同嘅評分（相符分優先、popularity 次之）
+        //   → 124905 嘅顯示名「哥斯拉」與查詢詞「哥吉拉」字面接近（繁簡等價）
+        //     且 popularity 最高 → 勝出 ✅
+        const _exactCands = [];
+        for (let i = 0; i < _pool.length; i++) {
+          // ★★★ v149.1：**字面**比對（不是 normalizeForMatching）★★★
+          //
+          // 為什麼：normalizeForMatching 會把繁體轉簡體 → 「權力遊戲」與
+          //   「权力游戏」變成同一個 key → 任何簡體命名的條目都會「命中」查詢詞。
+          //   實測：tv/224916 的 CN 名「权力游戏」→ 被當成含查詢詞「權力遊戲」
+          //     → 維持原命中 → 又揀錯咗（正解 tv/1399 的 TW 名是**字面**「權力遊戲」）。
+          //
+          // ★ 只比對「查詢詞原文」**字面**完全相同。
+          //   ★ 為什麼不加簡體變體？
+          //     「權力遊戲」的簡體 =「权力游戏」→ 若用它比對 → tv/224916
+          //     （另一部片，CN 名剛好就是「权力游戏」）會再度命中 → 揀錯。
+          //     → 簡體變體嘅命中**可信度太低** → 唔用。
+          //   ★ 那「使用者輸入簡體」的情況點算？
+          //     qRaw 本身就是簡體 → 字面比對自然會配簡體命名 ✅
+          //     （簡體查詢詞 → 簡體官方命名 = 字面相同，命中正確條目）
+          const _hit = (_titlesAll[i] || []).some(t => {
+            const x = String(t || '').trim();
+            return !!x && x === _qExact;
+          });
+          if (!_hit) continue;
+          const _r = _pool[i];
+          const _pop = Number.isFinite(Number(_r?.popularity)) ? Number(_r.popularity) : 0;
+          _exactCands.push({
+            r: _r,
+            score: _tmdbHitMatchScore(qRaw, _r),
+            pop: _pop,
+          });
+        }
+        if (_exactCands.length) {
+          _exactCands.sort((a, b) =>
+            (b.score - a.score) || (b.pop - a.pop));
+          const _better = _exactCands[0];
+          // ★ 舊命中條目的地區標題**保留** → 兩個名都會被試 → 只增不減
+          //   （若改選的條目就是原本的命中 → 無需保留，重複收集會浪費一次請求）
+          if (_better.r.id !== tmdbId) {
+            console.log(`[TMDB-diag] ★ 改用 id=${_better.r.id}` +
+              `（官方地區命名含查詢詞原文「${_qExact}」，score=${_better.score.toFixed(3)}` +
+              `, pop=${_better.pop.toFixed(1)}）`);
+            try {
+              _v149OldHitTitles = await _fetchTmdbRegionTitles(tmdbId, hitType).catch(() => []);
+              _v149OldHitId = tmdbId;
+            } catch {}
+            hit = _better.r;
+            tmdbId = hit.id;
+            hitType = (hit.media_type === 'movie' || hit.media_type === 'tv')
+              ? hit.media_type
+              : tmdbType;
+          } else {
+            console.log(`[TMDB-diag] ★ 命中條目 id=${tmdbId} 本身已含查詢詞原文` +
+              `「${_qExact}」（score=${_better.score.toFixed(3)}）→ 維持原命中`);
+          }
+        }
+      }
+    }
+  }
+
 
   // ★★ v125.1（效能）：把 id 寫進**共用** id cache ★★
   //   arc 路徑（getTMDBArcBoundariesBlocking）需要同一個 TMDb id。
@@ -2629,9 +2750,7 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   // ══════════════════════════════════════════════════════════════════
   // ★★ v124：hit 可能是跨型別條目 → translations 要打對型別的 endpoint。
   //   movie/990326 與 tv/990326 是不同的資源 → 打錯會 404 → 拿不到標題。
-  const hitType = (hit.media_type === 'movie' || hit.media_type === 'tv')
-    ? hit.media_type
-    : tmdbType;
+  // ★ v149：hitType 已在上方宣告（改選命中條目後會重算）→ 這裡不再重複宣告。
   // ★★ v125.4：標記「主命中條目 id」→ 讓 _fetchTmdbRegionTitles 只把
   //   **本條目自己**的 translations 登記進 primary 集合。
   //   （其他條目的名稱是「另一部作品」→ 不能拿來並行補搜。）
@@ -2703,6 +2822,8 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     }
     console.log(`[TMDB-diag] 地區標題橋接: ${regionTitles.join(' | ')}`);
   }
+
+
 
   // ★★ v124：跨型別條目的地區標題也收進來 ★★
   //
@@ -2845,6 +2966,96 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   }
   if (_siblingAliases.length) {
     console.log(`[TMDB-diag] 同名其他條目的地區標題（次順位）: ${_siblingAliases.join(' | ')}`);
+  }
+
+  // ★★★ v149（修正 A）：候選池的**前幾名條目**地區標題全部收進別名池 ★★★
+  //
+  // 症狀（實測 2026-12-01）：查「權力遊戲」（台譯《冰與火之歌：權力遊戲》）
+  //   → TMDb /search/tv 的候選池含 **tv/1399**（CN 官方命名 =「权力的游戏」）
+  //     與 tv/224916（另一部片，CN 命名 =「权力游戏」）
+  //   → 舊流程只取「被挑中那條」的地區標題 → 剛好挑中 224916
+  //     → 別名只有「权力游戏」
+  //   → 但站方索引的是「**权力的游戏**」（有「的」）→「权力游戏」→ 0 筆 → 少 10 筆。
+  //
+  // ★ 為什麼「只加候選、不改選中」就夠？
+  //   別名池會同時有「权力的游戏」（1399）與「权力游戏」（224916）。
+  //   tryExpand 依「**權威簡體**」等規則評分 → 「权力的游戏」是 CN 官方命名、
+  //   且與繁體查詢詞「權力遊戲」字面重疊更高 → 會被選中 ✅
+  //   而「权力游戏」也留在池裡 → 兩邊都試 → 資源只增不減。
+  //
+  // ★ 為什麼安全：
+  //   - 只是**多收**候選別名 → 試的 query 變多 → 可能稍慢，但不會漏資源。
+  //   - 收錄範圍限「候選池前 N 名」且需通過相關性門檻 → 不會收進無關條目。
+  //   - 這些名稱是同一個查詢詞下的 TMDB 條目 → 與主命中同一作品群。
+  {
+    // ★ 只收「相關性達標」的候選（避免把無關熱門片塞進來）
+    const _extraCands = (primaryPool || [])
+      .filter(r => r && r.id != null && r.id !== tmdbId)
+      .map(r => ({ r, s: _tmdbHitMatchScoreWithoutPop(qRaw, r) }))
+      .filter(x => x.s >= 0.20 || _tmdbHitMatchScore(qRaw, x.r) >= 0.30)
+      .sort((a, b) => (b.s - a.s) || (Number(b.r.popularity || 0) - Number(a.r.popularity || 0)))
+      .slice(0, 4)                      // ★ 最多 4 個 → 最多 4 個額外請求
+      .map(x => x.r);
+    if (_extraCands.length) {
+      const _extraTitles = await Promise.all(_extraCands.map(r => {
+        const t2 = (r.media_type === 'movie' || r.media_type === 'tv')
+          ? r.media_type : hitType;
+        return _fetchTmdbRegionTitles(r.id, t2).catch(() => []);
+      }));
+      let _added = 0;
+      for (const arr of _extraTitles) {
+        for (const rt of (arr || [])) {
+          if (!rt) continue;
+          const key = normalizeForMatching(String(rt).trim());
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          aliases.push(rt);
+          // ★★★ v149：**放 sibling 集合，不放 ownAliases** ★★★
+          //
+          // 為什麼：這些標題來自**其他條目**（不是主命中條目自己）
+          //   → 不能享有「權威地區標題」的地位（那會繞過續集別名閘門）。
+          //   實測「神鬼奇航」：主命中 movie/22 的 TW 標題是
+          //     「神鬼奇航：鬼盜船魔咒」（含冒號副標題）
+          //     → 站方索引的是**裸片名**「加勒比海盜」→ 副標題版搜不到。
+          //   若把它當權威 → 繞過「冒號副標題 = 另一部作品」的閘門
+          //     → 選中副標題版 → 少資源。
+          //   → 放 sibling → 排在主候選之後、且**仍受續集閘門約束**。
+          _siblingAliases.push(rt);
+          _added++;
+        }
+      }
+      if (_added) {
+        console.log(`[TMDB-diag] ★ 候選池其他條目的地區標題也收進別名池: ` +
+          _extraTitles.flat().join(' | '));
+      }
+    }
+  }
+
+  // ★★★ v149（修正 C 配套）：**改選前**那個命中條目的地區標題也收進來 ★★★
+  //
+  // 為什麼要收：v149 可能把主命中換成「官方地區命名含查詢詞原文」的條目
+  //   （實測「權力遊戲」：從 tv/224916 換到 tv/1399）。
+  //   換完之後新條目的地區標題是對的（「权力的游戏」），
+  //   但舊條目的標題（「权力游戏」）也可能正是站方在用的名 → 不能丟。
+  // ★ 放 sibling（不是 own）→ 排在主候選之後，且**仍受續集閘門約束**。
+  if (Array.isArray(_v149OldHitTitles) && _v149OldHitTitles.length) {
+    let _added = 0;
+    for (const rt of _v149OldHitTitles) {
+      if (!rt) continue;
+      const key = normalizeForMatching(String(rt).trim());
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      aliases.push(rt);
+      _siblingAliases.push(rt);
+      _added++;
+    }
+    if (_added) {
+      console.log(`[TMDB-diag] ★ 保留改選前條目(id=${_v149OldHitId})的地區標題: ` +
+        _v149OldHitTitles.join(' | '));
+    }
+    // ★ 用完即清 → 避免污染下一次查詢（module 級變數）
+    _v149OldHitTitles = [];
+    _v149OldHitId = null;
   }
 
   // ── 排序：簡體中文排前面 ──
@@ -4549,7 +4760,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 148,
+  WIDGET_VERSION: 149,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -4932,7 +5143,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.6.0",
+  version: "2.7.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
