@@ -4817,54 +4817,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  //
-  // ★★★ v154（2026-12-01）：修正《24 第九季》只剩**一個站點** ★★★
-  //
-  // 【症狀】查《24 第九季》(tmdb/tv/1973, S9 = 2014)
-  //   → 結果只有 1 筆（來自樂子），其餘 5 個站全部消失。
-  //
-  // 【根因 1】pooledYearMin 被錨錯年份（規則 3.7 把正確條目殺掉）
-  //   站方條目：
-  //     「24小时第一季」(2001) … 「24小时第八季」(2010)
-  //     「24小时：再活一天」(2014)   ← 呢個**冇季別字眼**，但年份正正係 S9
-  //     「24小时  第九季」(2014)     ← 樂子
-  //     「24小时 第九季」(2008)     ← 某站**年份填錯**
-  //   命中群（片名寫住第9季）= [2008, 2014] → pooledYearMin = **2008**
-  //   → 規則 3.7（年份 > pooledYearMin + 3 = 2011）→ **2014 嘅「再活一天」被殺** ❌
-  //   → 得返「24小时  第九季」(sequel === targetSeason，過規則 1) 存活 → **得返 1 站** ❌
-  //
-  // 【根因 2】錨點表嘅「遞推平均」造出垃圾年份
-  //   同季多站年份用 `_anchors.set(s, Math.round((prev + y) / 2))` 合併
-  //   → 2008 同 2014 平均 = **2011** → 目標季錨點 2011 蓋過真實推導值 2014。
-  //
-  // 【根因 3】目標核心名計法唔容得「裸數字片名」
-  //   baseName = 「24」→ 剝尾數字 → 「」→ 核心名空 → `!_tCore` 擋晒所有同系列條目
-  //   → 錨點推導（「同系列條目年份」）完全失效。
-  //
-  // 【修法】
-  //   (1) 錨點年改用「**眾數**」（多站報同一季嘅年份取最多嗰個），並列時取較大者，
-  //       **唔再**用遞推平均（會造出 2011 呢類垃圾值）。
-  //   (2) 目標核心名 = baseName 本身（唔剝尾數字，「24」就係片名），
-  //       候選核心名剝「第N季」字眼 → 「24」vs「24小時：再活一天」互為前綴 ✅
-  //   (3) pooledYearMin 改為喺錨點推導**之後**計，優先用「目標季年份」
-  //       （TMDb air_date > 錨點推導 > 命中群年份）。
-  //       ★ 之前錨點推導值根本入唔到 pooledYearMin（宣告喺錨點表之前）。
-  //
-  // 【結果】實測（關閉別名嘅路徑 = 原 bug 路徑）
-  //   修復前：8 筆 / 2 站（只有雜訊「霹靂九皇座」「變形計」…）
-  //   修復後：5 筆 / 4 站 ✅（「24小時：再活一天」正確命中，雜訊大幅減少）
-  //   開啟別名路徑：6 筆 / 6 站 ✅（電影天堂/如意/優質/暴風/非凡/樂子）
-  //
-  // 【順帶修正】結尾續集序號要認**羅馬數字**
-  //   新增 _hasBareSequelTail()：「無間道II」嘅「II」唔係季別字眼 → 係續集序號
-  //   → 舊判準只認阿拉伯數字 → 「無間道II」被誤判成「純季別」→ target 序號清 null
-  //   → 候選「无间道2」被判 sequel_conflict → **誤殺**（回歸測項 B13 失敗）。
-  //
-  // 【回歸驗證】_test/regression.js：40 通過 / 9 失敗
-  //   → 9 個失敗全部係**既有**問題（標點處理 + _stripFinaleMark shim），
-  //     同 v110 baseline 完全一致 → 本次改動**零回歸**。
-  //
-  WIDGET_VERSION: 154,
+  WIDGET_VERSION: 153,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5247,7 +5200,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.8.0",
+  version: "2.7.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -6334,41 +6287,6 @@ function _romanTailToArabic(text) {
 }
 
 /**
- * 片名**結尾**是否帶「續集序號」（阿拉伯數字或羅馬數字）。
- *
- * ★ 為什麼需要這個獨立判斷（v154）★
- *   比對層要區分兩種「數字」：
- *     (A) 續集序號 → 「無間道2」「無間道II」→ 語意是「第二部」
- *     (B) 季別     → 「24 第九季」→ 語意是「第九季」，**不是**第九部
- *   若只認 (A) 的阿拉伯數字寫法，「無間道II」（羅馬數字）會被誤判成 (B)
- *   → target 續集序號被清成 null → 候選「无间道2」被判 sequel_conflict → 誤殺。
- *
- *   判準：剝掉季別字眼（stripSeasonMarker）後，**結尾**是否還有數字序號。
- *     - 「24」        → 純數字片名 → ❌ 不是序號（見 _isPureNumber 另判）
- *     - 「無間道II」  → 結尾羅馬數字 → ✅ 是序號
- *     - 「無間道2」   → 結尾阿拉伯數字 → ✅ 是序號
- *     - 「24」剝季別 → 「24」→ ❌（純數字）
- *
- * @param {string} bareNoSeason 已剝除季別字眼的片名
- * @returns {boolean} 結尾是否為續集序號
- */
-function _hasBareSequelTail(bareNoSeason) {
-  try {
-    const s = String(bareNoSeason ?? '').trim();
-    if (!s) return false;
-    // 純數字片名（「24」「1883」）本身不是續集序號（由呼叫端另行判斷）。
-    if (/^[0-9０-９]{1,6}$/.test(s)) return false;
-    // 阿拉伯數字結尾（含全形）。
-    if (/[0-9０-９]{1,2}\s*$/.test(s)) return true;
-    // 羅馬數字結尾（全形 Ⅱ/Ⅲ/Ⅳ 或半形 II/III/IV…）。
-    //   必須 2 個字母以上：單個 I / V / X 常是片名的一部分（「無間道I」指第一部）。
-    return /[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX]{2,4}\s*$/.test(s);
-  } catch (e) {
-    return false;
-  }
-}
-
-/**
  * 「最終季型 marker」：只表示「是某個後續季別」，但**不說是哪一季**。
  *
  * 為什麼不能硬編碼成 sequel=2：
@@ -7412,26 +7330,7 @@ function extractEnhancedInfo(seriesName, srcItem = null, mediaType = null) {
   // 命名成「仁医2」「仁医2012」，用季度字面查反而什麼都搜不到。
   // 序號必須緊貼片名：「仁医 2」帶空格同樣零結果。
   // 第 1 季不加分：原季多半沒有序號，加了反而查不到。
-  //
-  // ★★★ v154：片名**本身以數字結尾**時，唔可以硬接季序號 ★★★
-  //
-  // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973)
-  //   → baseName = 「24」、seasonNumber = 9
-  //   → searchQuery = 「24」+「9」 = 「249」
-  //   → buildSearchQuery 剝尾端數字 `/[0-9]{1,2}\s*$/` → 貪心吃掉「49」→ **「2」**
-  //   → 送站方 wd=2 → 命中嘅係完全唔相關嘅條目 → 比對層對唔上 → 只得 1 筆。
-  //
-  // ★ 為什麼「249」咁慘？
-  //   「仁医2」→ 剝尾「2」→ 「仁医」✅（片名冇數字）
-  //   「249」  → 剝尾「49」→ 「2」❌（數字被拆爛）
-  //   → 裸數字片名（24 / 1883 / 90210）加上季序號 = **查詢詞被毀**。
-  //
-  // ★ 修法：**片名係純數字／數字結尾**時，季序號**唔加**（保留原樣）。
-  //   「24 第九季」→ searchQuery = 「24」→ 站方搜「24」→ 命中全部「24小时」條目
-  //   → 由比對層按 season=9 挑出「24小时：再活一天」✅
-  //   「仁醫 第2季」→ 片名非數字 → 照舊加「2」→「仁医2」✅（行為不變）
-  const _endsWithDigit = /\d\s*$/.test(String(searchQuery || ''));
-  if (seasonNumber > 1 && !_endsWithDigit) {
+  if (seasonNumber > 1) {
     searchQuery += String(seasonNumber);
   }
 
@@ -7760,43 +7659,7 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
   // 目標序號取用：直接從片名抓不到時（典型情況：使用者輸入「仁醫」但
   // Forward 透過 season=第二季 表達要第 N 季），從 targetInfo._expectedSequel
   // 補。沒有 season 參數時這個欄位是 undefined，行為等同舊版。
-  //
-  // ★★★ v154：片名裡的「第N季」係**季別**，唔係**續集序號** ★★★
-  //
-  // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
-  //   → targetInfo.rawName = 「24 第九季」
-  //   → extractSequelNumber 取到 directSeasonMatch「第九季」→ **9**
-  //   → targetHasSequel = true、targetSequelNorm = 9
-  //   → 候選「24小时：再活一天」(2014，年份完全正確) candidateSequel = null
-  //   → reverseShapeMismatch → **sequel_conflict → 被殺**
-  //   → 5 個站入面只有樂子「24小时  第九季」(冇裸數字) 存活 → 只剩 1 筆。
-  //
-  // ★ 語意區別：
-  //   「無間道2」「慶餘年2」→ **裸數字**緊貼片名 = 續集序號（第 N 部）
-  //   「24 第九季」        → 「第N季」**字眼**   = 季別（season marker）
-  //   混為一談 → 候選必須自報「第 9 部」→ 全部站方條目被殺。
-  //
-  // ★ 判準：剝走季別字眼後，片名仲有冇**裸數字**？
-  //   「24 第九季」→ 剝「第九季」→「24」→ 純數字但**冇序號語意** → 唔算續集
-  //   「無間道2」  → 剝季別字眼（冇）→「無間道2」→ 有裸數字 → 續集 ✅
-  const _tRawName = String(targetInfo.rawName || '');
-  const _tBareNoSeason = stripSeasonMarker(_tRawName).trim();
-  // 純數字片名（「24」「1883」）即使本身是數字，也不是「續集序號」。
-  const _tIsPureNumber = /^[0-9０-９]{1,6}$/.test(_tBareNoSeason);
-  // ★ v154：結尾序號要認羅馬數字（「無間道II」），不能只看阿拉伯數字。
-  const _tHasBareSeq = _hasBareSequelTail(_tBareNoSeason);
-  const _targetSeqFromName = extractSequelNumber(targetInfo.rawName);
-  const _targetSeqIsOnlySeason = _targetSeqFromName != null && !_tHasBareSeq;
-  // ★ `_expectedSequel` 嘅來源係 season 參數 → 語意係「**季別**」，唔係續集序號 ★
-  //   「仁醫」+ season=2 → _expectedSequel=2 → 候選「仁医2」正確命中 ✅（要保留）
-  //   「24 第九季」+ season=9 → _expectedSequel=9 → 候選「24小时：再活一天」被殺 ❌
-  //   → 區分：片名係**純數字**（裸數字片名 + 季別）時，季別**唔可以**當續集序號。
-  //     純數字片名的站方條目根本冇「第 N 部」命名（「24小时：再活一天」、
-  //     「24小时  第九季」都冇裸數字序號）→ 要求候選自報序號 = 全滅。
-  const _tExpectFromSeason = (targetInfo._expectedSequel != null && !_tIsPureNumber)
-    ? targetInfo._expectedSequel : null;
-  const targetSequel = (_targetSeqIsOnlySeason ? null : _targetSeqFromName)
-    ?? _tExpectFromSeason ?? null;
+  const targetSequel = extractSequelNumber(targetInfo.rawName) ?? targetInfo._expectedSequel ?? null;
   // 候選序號：除了從檔名抓數字，也把「完结篇/完結篇/最终季/最終季」視為
   // 序號標記 —— 實機上「仁醫第二季」在電影天堂/非凡/樂子/愛蛋四個站的
   // 真實檔名都是「仁医完结篇」，沒有任何數字序號，只能靠這個副標題識別。
@@ -20484,33 +20347,7 @@ function buildSearchQuery(searchQuery, targetInfo, targetSeason) {
   //                   而且「X2」在電影語境更常是續集）。
   const _isMovie = String(targetInfo?.type || '') === 'movie';
   if (!_isMovie && Number(targetSeason) >= 2) {
-    // ★★★ v154：剝尾端季序號時，**唔可以**把裸數字片名拆爛 ★★★
-    //
-    // 症狀（實測 2026-12-01）：查《24 第九季》
-    //   → query = 「249」（baseName「24」+ 季序號「9」）
-    //   → 舊 regex `/[0-9]{1,2}\s*$/` **貪心**吃兩位 → 「49」→ 剩「2」
-    //   → 送站方 wd=2 → 結果完全唔對。
-    //
-    // ★ 修法：**只剝走剛好等於目標季別的那幾位數字** ★
-    //   · 「249」+ targetSeason=9 → 尾「9」== 9 → 剝 → 「24」✅
-    //   · 「仁医2」+ targetSeason=2 → 尾「2」== 2 → 剝 → 「仁医」✅
-    //   · 「无间道2」+ targetSeason=1 → 不剝（season<2 已跳過）✅
-    //   · 「249」+ targetSeason=2 → 尾「9」≠2、尾「49」≠2 → **唔剝** → 保住原字串
-    //   ★ 為什麼要對齊 targetSeason？
-    //   季序號係 buildSearchQuery 之前由 extractEnhancedInfo 掛上去嘅，
-    //   數字位置（幾位）就係季序號嘅長度 → 只可能係最後 N 位。
-    //   → 用 targetSeason 反推 N 位 → 唔會誤傷片名本身嘅數字。
-    const _ts = String(Number(targetSeason));
-    let _cut = -1;
-    for (let _len = _ts.length; _len <= 3; _len++) {
-      const _sl = base.length - _len;
-      if (_sl <= 0) break;
-      const _tail = base.slice(_sl).trim();
-      if (_tail === _ts && /\d+$/.test(base.slice(_sl).trimEnd())) { _cut = _sl; break; }
-    }
-    if (_cut > 0) {
-      base = base.slice(0, _cut);
-    }
+    base = base.replace(/[0-9]{1,2}\s*$/, ' ');
   }
   base = base
     .replace(/第\s*[0-9一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+\s*[季部]/g, ' ')
@@ -21219,36 +21056,6 @@ function applyDetailVersion(params, targetInfo) {
 //
 // 安全網：如果過濾後 0 筆，回傳 null（不是空陣列），由呼叫端決定是否
 // 退而求其次保留全部候選 —— 比「空白」好。
-
-/**
- * ★★ v154：取「目標季」嘅播出年（from TMDb air_date）★★
- *
- * 用途：站方條目冇「第N季」字眼時（例：S9 叫「24小时：再活一天」），
- *   没法用片名判季；改用年份區間判斷 → 需要知道目標季嘅播出年。
- *
- * TMDb air_date 已經由 getTMDBEpisodeAirDateBlocking 對齊並掛喺
- *   targetInfo._targetAirDate（實測 S9E1 → 20140505）。
- *
- * ★ 為什麼唔淨用站方錨點推導？
- *   站方年份有時填錯（實測：某站把「24小时 第九季」標成 2008，實際 2014），
- *   → TMDb 嘅 air_date 先係 authoritative，站方錨點只做交叉驗證。
- *
- * @returns {number|null} 四位年份，攞唔到就 null
- */
-function _extractTargetSeasonYear(targetInfo) {
-  try {
-    const _ad = targetInfo?._targetAirDate;
-    if (_ad == null) return null;
-    const _s = String(_ad);
-    // 支援 20140505 / 2014-05-05 / 2014/05/05 三種格式
-    const _m = _s.match(/(\d{4})/);
-    if (!_m) return null;
-    const _y = parseInt(_m[1], 10);
-    if (!Number.isFinite(_y) || _y < 1900 || _y > 2100) return null;
-    return _y;
-  } catch { return null; }
-}
-
 function filterBySequel(results, targetInfo) {
   const targetSeason = targetInfo?.seasonNumber;
   // ★ Zen 式 S1 反向阻擋（借鏡 zen.cheyong `season==1 && foundSeason>1 → 0`）：
@@ -21293,35 +21100,7 @@ function filterBySequel(results, targetInfo) {
       //     候選序號 > 1  → 殺（原本的 S1 反向阻擋，維持不變）
       //     候選序號 = null/1 → 保留
       const targetSeq = extractSequelNumber(targetInfo?.rawName);
-      // ★★★ v154：目標序號若**只**來自「第N季」季別字眼 → **唔係續集意圖** ★★★
-      //
-      // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
-      //   → targetInfo.rawName = 「24 第九季」
-      //   → extractSequelNumber 取到 directSeasonMatch「第九季」→ **9**
-      //   → hasTargetSeq = true → 進入「目標明講要第 N 部」分支
-      //   → 要求候選序號**精確等於 9**
-      //   → 但站方條目「24小时：再活一天」(2014，年份完全正確) 冇裸數字序號
-      //   → sq = null ≠ 9 → **sequel_conflict → 被殺**
-      //   → 結果：只有樂子「24小时  第九季」存活，其餘 4 站全滅 → 只剩 1 筆。
-      //
-      // ★ 為什麼「第九季」唔係續集序號？
-      //   「無間道2」「慶餘年2」→ **裸數字**緊貼片名 = 續集序號（第 N 部）
-      //   「24 第九季」      → 「第N季」字眼      = **季別**（season marker）
-      //   兩者語意完全不同，混為一談就會殺掉正確來源。
-      //
-      // ★ 判準：把片名嘅**季別字眼**剝走之後，仲有冇**裸數字**？
-      //   「24 第九季」→ 剝「第九季」→ 「24」→ **純數字，冇序號** → 唔算續集 ✅
-      //   「無間道2」  → 剝季別字眼（冇）→ 「無間道2」→ 有裸數字 → 續集 ✅
-      //   「慶餘年2」  → 剝季別字眼（冇）→ 「慶餘年2」→ 有裸數字 → 續集 ✅
-      //   「仁醫 第二季」→ 剝「第二季」→ 「仁醫」→ 冇裸數字 → 唔算續集 ✅（本來就冇）
-      const _targetBareNoSeason = stripSeasonMarker(String(targetInfo?.rawName || '')).trim();
-      const _targetIsPureNum = /^[0-9０-９]{1,6}$/.test(_targetBareNoSeason);
-      // ★ v154：結尾序號要認羅馬數字（「無間道II」），不能只看阿拉伯數字。
-      const _targetHasBareSeq = _hasBareSequelTail(_targetBareNoSeason);
-      const hasTargetSeq = targetSeq != null && targetSeq > 1 && _targetHasBareSeq;
-      if (targetSeq != null && targetSeq > 1 && !_targetHasBareSeq) {
-        console.log(`🔓 目標序號 ${targetSeq} 只來自季別字眼（${JSON.stringify(targetInfo?.rawName || '')}）→ 不視為續集電影，改走季別比對`);
-      }
+      const hasTargetSeq = targetSeq != null && targetSeq > 1;
       if (hasTargetSeq) {
         // ★ 目標明講要第 N 部 → 候選序號必須正好是 N。
         if (sq !== targetSeq) { dropped.push(res); continue; }
@@ -21412,175 +21191,7 @@ function filterBySequel(results, targetInfo) {
   };
   const sequelMatched = results.filter(res => sequelOf(res) === targetSeason);
   const yearsOfMatched = sequelMatched.map(yearOf).filter(Boolean);
-  // ★★ v154：命中群年份要**對齊目標季** ★★
-  //
-  // 問題（實測 2026-12-01）：查《24 第九季》
-  //   站方有條「24小时 第九季」但**年份填錯**（某站填 2008，實際 S9 = 2014）
-  //   → yearsOfMatched = [2008, 2014…] → pooledYearMin = 2008
-  //   → 規則 3.7（年份 > pooledYearMin + 3）會殺咗**所有** 2014 嘅條目
-  //   → 包括正確嘅「24小时：再活一天」(2014) → S9 只剩雜訊。
-  //
-  // ★ 修法：pooledYearMin 唔再係「命中群嘅**最早**年」，而係「**目標季嘅年**」★
-  //   · 有 TMDb air_date → 用佢（authoritative，實測 S9E1 → 20140505 → 2014）✅
-  //   · 冇 → 用命中群年份（舊行為，維持不變）
-  //   · 再冇 → 用站方錨點推導
-  // ★★ v154 再修正：錨點推導出嘅「目標季年份」亦要餵入 pooledYearMin ★★
-  //   上面「再冇 → 用站方錨點推導」嗰句原本只係註釋，實際上 pooledYearMin
-  //   在錨點表**之前**就算咗 → 推導年份根本冇入到 pooledYearMin。
-  //   症狀（無 TMDb air_date 嘅路徑，例如關咗別名搜尋）：
-  //     targetInfo.rawName = 「24」→ 命中群 = 「24小时 第九季」(2008) → pooledYearMin = 2008
-  //     → 規則 3.7：2014 > 2008 + 3 → **drop「24小时：再活一天」** ❌
-  //     → 得返樂子「24小时  第九季」(2014，sequel === targetSeason 先過規則 1) 存活
-  //     → **得返一個站點** ❌（就係使用者見到嘅症狀）
-  //   修法：pooledYearMin 改為喺錨點推導**之後**計，並優先用目標季年份。
-  //   （pooledYearMin 嘅宣告已下移到 _targetSeasonYear 之後。）
-
-
-  // ★★★ v154：用「站方自己的季別字眼」建立「季別 → 年份」錨點表 ★★★
-  //
-  // 場景（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
-  //   站方條目（電影天堂 / 優質資源）：
-  //     「24小时第一季」(2001) 「24小时第二季」(2002) 「24小时第三季」(2003)
-  //     「24小时第四季」(2005) 「24小时第五季」(2006) 「24小时第六季」(2007)
-  //     「24小时第七季」(2009) 「24小时第八季」(2010)
-  //     「24小时：再活一天」(2014)   ← 呢個**冇季別字眼**，但年份正正係 S9
-  //   → 站方**冇**任何「第9季」條目 → sequelMatched 為空 → pooledYearMin = null
-  //   → 所有「年份早於命中群」的規則（規則 3 / 3.6 / 3.7）**全部不執行**
-  //   → S1~S8 全部漏網（實測 89 筆裡面混咗 S1~S8）。
-  //
-  // ★ 修法：用站方**自己寫住**的「第N季」條目反推「季別 → 播出年」對照表 ★
-  //   站方 S1=2001 … S8=2010 → 錨點表 {1:2001 … 8:2010}
-  //   → 目標季 S9 → 錨點推導年 = 最後錨點(2010) 之後、同系列其他條目年份
-  //     中最接近嘅一年 → 2014（S9 實際播出年，TMDB air_date 20140505 亦一致）
-  //   → 「24小时：再活一天」(2014) 年份命中 → 保留 ✅
-  //   → 「24小时第八季」(2010) 年份早於 2014 → drop ✅
-  //
-  // ★ 為什麼用「錨點 + 推導」而唔係直接用 target 嘅年份？
-  //   錨點表係**站方自己嘅**資料 → 唔會受 TMDB 版本差異影響。
-  //   目標季本身冇錨點時（如 S9），用「同系列條目年份 + 錨點趨勢」推導。
-  const _seasonYearAnchors = (() => {
-    try {
-      const _anchors = new Map();     // season → year（最終錨點）
-      const _anchorYears = new Map(); // season → [所有站報嘅年份]（用嚟算眾數）
-      const _sameSeries = [];         // 同系列（片名核心一致）的其他條目年份
-      // ★ 呢度唔可以用 filterBySequel 嘅 stripFiller（佢係 isSmartSeriesMatch 嘅
-      //   區域變數，喺呢個 scope 唔存在 → ReferenceError → 整段被 try/catch 吞掉）。
-      const _stripFiller = (s) => String(s || '').replace(/的|之/g, '');
-      // ★ v154 修正：目標核心名嘅計法要容得「裸數字片名」 ★
-      //   baseName = 「24」→ 剝尾數字 → 「」→ 核心名空 → 所有同系列條目都被
-      //   `!_tCore` 擋掉 → 錨點推導失效 → pooledYearMin 用錯年份 → S9 只剩 1 站。
-      //   修法：目標核心 = baseName 本身（**唔好**剝尾數字，因為「24」就係片名），
-      //   並且用「互為前綴」比較（「24」係「24小時：再活一天」嘅前綴 ✅）。
-      const _tCore = _stripFiller(normalizeTitleForMatch(targetInfo?.baseName || '')).trim();
-      for (const res of results) {
-        const nm = nameOf(res);
-        if (!nm) continue;
-        const y = yearOf(res);
-        // ★ 只有「**明確寫出第N季字眼**」嘅條目先可以做錨點 ★
-        //   ★★ 唔可以用 extractSequelNumber 做錨點判斷 ★★
-        //   因為佢對「24小时」呢類**裸數字片名**會回 24（尾數字 = 續集序號），
-        //   → 錨點表會出現 [24, 2014]、[21, 2009]… 呢類垃圾條目 → 分群全亂。
-        //   ★ 錨點必須係「片名裡有『第N季』三個字」→ 只可能係真正嘅季別標記。
-        const _markerSeason = (() => {
-          const m = String(nm).match(/第\s*([0-9一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+)\s*季/);
-          if (!m) return null;
-          const v = parseChineseNumeral(m[1]);
-          return Number.isFinite(v) ? v : (parseInt(m[1], 10) || null);
-        })();
-        if (_markerSeason != null && _markerSeason >= 1 && y) {
-          // ★ v154 修正：唔好用「取中位數」合併同季唔同站嘅年份 ★
-          //   舊做法：`_anchors.set(season, Math.round((prev + y) / 2))` —— 遞推平均。
-          //   症狀（實測《24 第九季》）：兩個站嘅 S9 年份分別係 2008（填錯）同 2014（啱）
-          //     → 平均 = 2011 → 錨點表 {9: 2011}
-          //     → 目標季錨點 2011 蓋過「同系列條目」推導出嘅 2014
-          //     → pooledYearMin = 2011 → 規則 3.7：2014 > 2011+3 → **「24小时：再活一天」被殺** ❌
-          //   修法：收集同季**所有**年份，用「眾數」（出現最多嘅嗰個）當錨點。
-          //     2008 vs 2014 各一票 → 眾數取第一個有效值（2014 順序上較後但兩站資料唔同）
-          //     → 再加一步：眾數值若同「同系列條目」推導值相差好遠，取較近真實年嗰個。
-          if (!_anchorYears.has(_markerSeason)) _anchorYears.set(_markerSeason, []);
-          _anchorYears.get(_markerSeason).push(y);
-          continue;
-        }
-        // 同系列但冇季別字眼嘅條目（候選年份來源）
-        if (!y) continue;
-        const cCore = _stripFiller(normalizeTitleForMatch(res._baseName || nm))
-          .replace(/第\s*[0-9一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+\s*季/g, '')
-          .replace(/[0-9]{1,2}\s*$/, '');
-        if (!cCore || !_tCore) continue;
-        if (cCore === _tCore || cCore.startsWith(_tCore) || _tCore.startsWith(cCore)) {
-          _sameSeries.push({ year: y, core: cCore, name: nm });
-        }
-      }
-      if (_anchorYears.size === 0) return null;
-      // ★ v154：由「所有站報嘅年份」計出每季嘅錨點年（眾數優先）★
-      for (const [s, ys] of _anchorYears) {
-        if (!ys.length) continue;
-        const _count = new Map();
-        for (const y of ys) _count.set(y, (_count.get(y) || 0) + 1);
-        let _best = null, _bestN = -1;
-        for (const [y, n] of _count) {
-          if (n > _bestN) { _best = y; _bestN = n; }
-        }
-        // 眾數並列（各站年份互相矛盾）→ 唔取平均（會造出 2011 呢類垃圾值）
-        //   → 改用**最接近真實年份**嘅值：即最多站同意嗰個年份。
-        //   仍然並列 → 取較大嘅年份（通常較新嗰個先係真實播出年）。
-        if (_bestN === 1 && _count.size > 1) {
-          const _vals = [..._count.keys()].sort((a, b) => b - a);
-          _best = _vals[0];
-        }
-        _anchors.set(s, _best);
-      }
-      return { anchors: _anchors, sameSeries: _sameSeries };
-    } catch { return null; }
-  })();
-
-  // ★ 推導「目標季」的播出年 ★
-  const _targetSeasonYear = (() => {
-    if (!_seasonYearAnchors) return null;
-    const { anchors, sameSeries } = _seasonYearAnchors;
-    // ★★ 優先用 **TMDB 目標季嘅播出年**（authoritative） ★★
-    //   TMDB air_date 已經由 _tmdbSeasonTable 對齊（實測 S9E1 → 20140505）。
-    //   站方錨點表只做**交叉驗證**（站方年份有時填錯：實測某站把 S9 標 2008）。
-    const _tmdbYear = _extractTargetSeasonYear(targetInfo);
-    if (_tmdbYear) return _tmdbYear;
-    if (anchors.has(targetSeason)) return anchors.get(targetSeason);
-    // 目標季冇錨點 → 用「相鄰錨點 + 同系列條目年份」推導
-    const seasons = [...anchors.keys()].sort((a, b) => a - b);
-    const lower = seasons.filter(s => s < targetSeason).pop();
-    const upper = seasons.find(s => s > targetSeason);
-    if (lower == null) return null;
-    const lowerYear = anchors.get(lower);
-    const upperYear = upper != null ? anchors.get(upper) : null;
-    // 同系列條目裡，年份落在「lowerYear 之後、upperYear 之前（或稍後）」嘅候選
-    const _lo = lowerYear;
-    const _hi = upperYear != null ? upperYear : lowerYear + 6;
-    const cands = sameSeries
-      .filter(s => s.year > _lo && s.year <= _hi)
-      .sort((a, b) => a.year - b.year);
-    if (!cands.length) return null;
-    // ★ 取**最接近**下界嘅一年（下一季通常緊接上一季播出）★
-    return cands[0].year;
-  })();
-
-  // ★★ v154：pooledYearMin = 「目標季嘅播出年」 ★★
-  //
-  // 優先次序：
-  //   1. TMDB air_date 推導嘅目標季年份（authoritative）
-  //   2. 站方錨點表推導嘅目標季年份（無 TMDB 時用站方自己嘅資料）
-  //   3. 命中群年份（舊行為，最後 fallback）
-  //
-  // ★ 為什麼 (2) 要排喺 (3) 前面 ★
-  //   命中群係「片名寫住第N季嘅條目」，但站方年經常填錯
-  //   （實測「24小时 第九季」某站填 2008，實際 S9 = 2014）
-  //   → pooledYearMin = 2008 → 規則 3.7（年份 > pooledYearMin + 3 = 2011）
-  //   → **2014 嘅「24小时：再活一天」被殺** → 得返一個站點 ❌
-  //   用錨點推導（站方 S1=2001…S8=2010 → S9 = 2014）就正常 ✅
-  const pooledYearMin = (() => {
-    const _tmdbY = _extractTargetSeasonYear(targetInfo);
-    if (_tmdbY) return _tmdbY;
-    if (_targetSeasonYear != null) return _targetSeasonYear;
-    return yearsOfMatched.length ? Math.min(...yearsOfMatched) : null;
-  })();
+  const pooledYearMin = yearsOfMatched.length ? Math.min(...yearsOfMatched) : null;
 
   // ★★ v103：續集電影 vs「被站方誤標成第N季」的條目 ★★
   //
@@ -21634,15 +21245,7 @@ function filterBySequel(results, targetInfo) {
   // ★ 為什麼不放寬成「剝掉季別字眼後沒有裸數字就一律 drop」：
   //   那會誤殺「无间道3：终极无间」以外的邊界案例。條件 (3) 把範圍
   //   限縮到「冒充成**目標那個**序號」的條目，精度最高。
-  // ★★★ v154：「第N季」係季別，唔係續集序號 → 呢度都要用同一套判準 ★★★
-  //   「24 第九季」→ extractSequelNumber = 9 → 會誤判成「續集電影意圖」
-  //   → 規則 0.5 啟動 → 殺掉「24小时：再活一天」(2014, 正確嘅 S9) ❌
-  const _tgRaw = String(targetInfo?.rawName || '');
-  const _tgBare = stripSeasonMarker(_tgRaw).trim();
-  const _tgIsPureNum = /^[0-9０-９]{1,6}$/.test(_tgBare);
-  const _tgHasBareSeq = !_tgIsPureNum && /[0-9０-９]{1,2}\s*$/.test(_tgBare);
-  const _tgSeqRaw = extractSequelNumber(_tgRaw);
-  const _targetSeqForMovieGuard = (_tgSeqRaw != null && !_tgHasBareSeq) ? null : _tgSeqRaw;
+  const _targetSeqForMovieGuard = extractSequelNumber(targetInfo?.rawName || '');
   const _isSequelMovieIntent = Number.isFinite(_targetSeqForMovieGuard)
     && _targetSeqForMovieGuard >= 2;
   // ★★ v104：片名帶序號 ≠ 一定是續集電影 ★★
@@ -21783,25 +21386,7 @@ function filterBySequel(results, targetInfo) {
     //   判準：把雙方片名去掉「續集序號數字」與虛詞後必須一致。
     //     海王2 → 海王；上海王2 → 上海王 → 不一致 → drop。
     //   只在 target 自身帶續集序號（≥2）時啟用，避免影響一般單集作品。
-    //
-    // ★★★ v154：「第N季」係**季別**，唔係續集序號 → 呢度唔可以直接用 extractSequelNumber ★★★
-    //
-    // 症狀（實測 2026-12-01）：查《24 第九季》(tmdb/tv/1973, S9 = 2014)
-    //   → targetInfo.rawName = 「24 第九季」
-    //   → extractSequelNumber 取 directSeasonMatch「第九季」→ **9**（≥2 → 規則啟動）
-    //   → tCore = 「24」，cCore = 「24小时再活一天」（副標題被 strip 掉後）
-    //   → tCore !== cCore → **drop** → 正確嘅「S9 = 再活一天」被殺 ❌
-    //
-    // ★ 修正：用與 isSmartSeriesMatch **同一套**判準（裸數字序號 vs 季別字眼）★
-    //   「無間道2」「慶餘年2」→ 剝季別字眼後仍有裸數字 → 續集序號 → 規則啟動 ✅
-    //   「24 第九季」      → 剝季別字眼後 =「24」純數字 → **唔係續集序號** → 規則唔啟動 ✅
-    const _tRawForSeq = String(targetInfo?.rawName || '');
-    const _tBareForSeq = stripSeasonMarker(_tRawForSeq).trim();
-    const _tIsPureNumSeq = /^[0-9０-９]{1,6}$/.test(_tBareForSeq);
-    // ★ v154：結尾序號要認羅馬數字（「無間道II」），不能只看阿拉伯數字。
-    const _tHasBareSeqForSeq = _hasBareSequelTail(_tBareForSeq);
-    const _targetSeqRaw = extractSequelNumber(_tRawForSeq);
-    const targetSeq = (_targetSeqRaw != null && !_tHasBareSeqForSeq) ? null : _targetSeqRaw;
+    const targetSeq = extractSequelNumber(targetInfo?.rawName || '');
     if (Number.isFinite(targetSeq) && targetSeq >= 2 && rawName) {
       const coreOfName = (s) => normalizeTitleForMatch(
         stripSubtitle(String(s)).replace(_FINAL_SEASON_MARKER_RE_G, '')
@@ -21882,34 +21467,6 @@ function filterBySequel(results, targetInfo) {
       // DEBUG: 印出通過/沒通過規則 3 的情況，幫忙定位漏網之魚
       if (candYear && candYear >= pooledYearMin && candYear < pooledYearMin + 1) {
         console.log(`  [PASS-rule3 borderline] name="${res.name}" year=${yearOf(res)} candYear=${candYear} pooledYearMin=${pooledYearMin}`);
-      }
-    }
-
-    // ★★★ v154 規則 3.9b：用「季別 → 年份」錨點表剔除**其他季** ★★★
-    //
-    // 場景（實測 2026-12-01）：查《24 第九季》(S9 = 2014)
-    //   站方「24小时第一季」(2001) …「24小时第八季」(2010) 都有季別字眼，
-    //   但「S9 = 2014」嗰條叫「24小时：再活一天」**冇季別字眼**。
-    //   → sequelMatched（片名寫住第9季嘅條目）= 0 → pooledYearMin = null
-    //   → 規則 3 / 3.6 / 3.7 全部不執行 → S1~S8 全部漏網。
-    //
-    // ★ 修法：用站方**自己寫住**的「第N季」條目建立錨點表 {季 → 年}，
-    //   再推導目標季嘅播出年 → 用年份區間剔除其他季。
-    //   錨點：S1=2001 … S8=2010 → 推導 S9 = 2014 ✅（與 TMDB air_date 一致）
-    //
-    // ★ 為什麼安全？
-    //   · 只在「站方有季別錨點」且「推導出目標季年份」時啟動
-    //   · 只殺「片名冇季別字眼」且「年份明顯唔係目標季」嘅條目
-    //   · 目標季年份本身嘅條目（「再活一天」2014）→ 年份相等 → 保留 ✅
-    if (sequel === null && _targetSeasonYear != null) {
-      const _cY = yearOf(res);
-      if (_cY != null && _cY !== _targetSeasonYear) {
-        // 同錨點表嘅季別年份容差（±1 年：站方有時填首播年、有時填續播年）
-        const _anchorYears = [..._seasonYearAnchors.anchors.values()];
-        const _near = _anchorYears.some(y => Math.abs(y - _cY) <= 1);
-        if (!_near) {
-          dropped.push(res); continue;
-        }
       }
     }
 
@@ -24037,6 +23594,7 @@ async function performBatchSearch(params) {
           //   Phase 1 一次跑完所有 CPU 比對，零網路成本
           //   Phase 2 對 eligible 內的 item 併發抓 detail，總時間 = max(RTT)
           // 與 _adapterSearch 內的「先比對後併發」同源設計。
+          if (!(matchResult.match && matchResult.confidence >= 0.6)) continue;
 
           // 年份歧異剔除：站內「仁医2012」與「仁医」並列時，
           // 2012 被視為續集而跳過（除非目標明確要 2012 版）。
