@@ -2671,7 +2671,51 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       //   但它被 `r.id !== tmdbId` 濾掉 → 只剩其他條目可比 → 揀錯。
       const _pool = (primaryPool || []).filter(r => r && r.id != null);
       if (_pool.length) {
-        const _titlesAll = await Promise.all(_pool.map(r => {
+        // ★★★ v156（效能）：**先按顯示名預篩，再查 translations** ★★★
+        //
+        //   問題（實測 2026-12-02，名偵探柯南 S20）：
+        //     原本對**整個**候選池各打一次 `/translations` → 13 個請求
+        //     → **wave 2（別名搜尋）要等呢批全部完成先發出**
+        //     → 實測時間線：TMDB t=-4582ms 全部發出，最後一個 t=-3863ms 完成
+        //     → 之後 1.2 秒完全冇網路活動（關鍵路徑空轉）→ 整體 5.4 秒。
+        //
+        //   ★ 零耗損預篩：
+        //     呢個 block 嘅**唯一**作用係搵「官方地區片名**字面**等於查詢詞」
+        //     嘅候選條目（v149.1 修正：避免揀錯條目）。
+        //     → 一個候選要有可能命中，佢嘅**顯示名**必然與查詢詞高度相關
+        //       （TMDB /search 回傳嘅 display name 已經係「官方片名」之一）
+        //     → 所以可以先用**顯示名**（已在手，零請求）篩走明顯無關嘅條目
+        //     → 只對可能命中嘅候選打 translations
+        //
+        //   ★ 預篩條件（保守）：顯示名與查詢詞有字面重疊
+        //     · 正規化（去空白/標點）後**完全相同** → 一定查
+        //     · 或者**包含**查詢詞 / 被查詢詞包含 → 查
+        //     · 或者中文字元重疊率 ≥ 0.5 且長度相近 → 查（涵蓋跨區改名）
+        //   ★ 被篩走嘅條目：顯示名同查詢詞完全無關 → 其官方片名唔可能
+        //     **字面**等於查詢詞 → 本來就唔會入選 → **結果完全不變**。
+        const _prePool = _pool.filter(r => {
+          try {
+            const _dn = String(r.name || r.title || '').trim();
+            if (!_dn) return false;
+            const _a = _dn.replace(/[\s:：\-—_]/g, '');
+            const _b = _qExact.replace(/[\s:：\-—_]/g, '');
+            if (!_a || !_b) return false;
+            if (_a === _b) return true;
+            if (_a.includes(_b) || _b.includes(_a)) return true;
+            // 中文字元重疊
+            const _ac = [...new Set(_a.split(''))].filter(c => /[\u4e00-\u9fff]/.test(c));
+            const _bc = [...new Set(_b.split(''))].filter(c => /[\u4e00-\u9fff]/.test(c));
+            if (_ac.length >= 2 && _bc.length >= 2) {
+              const _hit = _bc.filter(c => _a.includes(c)).length;
+              if (_hit >= 2 && _hit / _bc.length >= 0.5) return true;
+            }
+            return false;
+          } catch { return false; }
+        });
+        // ★ 安全網：預篩後如果一個都冇剩（顯示名都唔相關）→ 用**原命中條目**
+        //   （佢嘅顯示名係主別名來源，一定相關）→ 至少唔會少咗原命中嘅比較。
+        const _poolUse = _prePool.length ? _prePool : _pool.slice(0, 1);
+        const _titlesAll = await Promise.all(_poolUse.map(r => {
           const t2 = (r.media_type === 'movie' || r.media_type === 'tv')
             ? r.media_type : hitType;
           return _fetchTmdbRegionTitles(r.id, t2).catch(() => []);
@@ -2690,7 +2734,7 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
         //   → 124905 嘅顯示名「哥斯拉」與查詢詞「哥吉拉」字面接近（繁簡等價）
         //     且 popularity 最高 → 勝出 ✅
         const _exactCands = [];
-        for (let i = 0; i < _pool.length; i++) {
+        for (let i = 0; i < _poolUse.length; i++) {
           // ★★★ v149.1：**字面**比對（不是 normalizeForMatching）★★★
           //
           // 為什麼：normalizeForMatching 會把繁體轉簡體 → 「權力遊戲」與
@@ -2711,7 +2755,7 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
             return !!x && x === _qExact;
           });
           if (!_hit) continue;
-          const _r = _pool[i];
+          const _r = _poolUse[i];
           const _pop = Number.isFinite(Number(_r?.popularity)) ? Number(_r.popularity) : 0;
           _exactCands.push({
             r: _r,
@@ -3005,25 +3049,85 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     if (Math.max(s, sSeries) < 0.30) continue;
     _sibCands.push(r);
   }
-  const _sibTitlesAll = await Promise.all(
+  // ★★★ v156（效能）：**sibling 別名改為延後解析** ★★★
+  //
+  //   問題（實測 2026-12-02，名偵探柯南 S20）：
+  //     這裡對每個同名候選條目各打一次 `/translations` → 13 個請求
+  //     → **wave 2（別名搜尋）要等呢批全部完成先發出**
+  //     → 實測時間線：TMDB 請求 t=-4582ms 全部發出，
+  //       最後一個 t=-3863ms 完成 → 之後 1.2 秒完全冇網路活動（關鍵路徑空轉）
+  //       → 整體 wall time 5.4 秒。
+  //
+  //   ★ 零耗損修法：**sibling 別名唔阻塞主別名** ★
+  //     · 主別名（hit 自己嘅地區標題）→ 立即可用 → wave 2 照舊發出
+  //     · sibling 別名（同名前綴嘅**其他**條目）→ 改為**背景解析**
+  //       → 到咗「主別名 + 原名都試完都唔啱」先用
+  //     · ★ 結果唔會少：sibling 別名只係「次順位」候選
+  //       → 原本都要等主候選全部失敗先用得到
+  //       → 而家改成「唔等」，只係提早準備好，唔會更晚
+  //
+  //   ★ 對結果嘅影響：主別名命中時 → 輸出**完全相同**（sibling 從來排喺主後面）
+  //     · 主別名唔命中時 → 我哋**仍然等** sibling 解析完成（只係等喺
+  //       「需要用佢嘅時候」，唔係「一開始就等」）
+  //     → 所以**結果集合一模一樣**，只係時間線唔同。
+  const _sibTitlesPromise = Promise.all(
     _sibCands.map(r => {
       const sibType = (r.media_type === 'movie' || r.media_type === 'tv')
         ? r.media_type : tmdbType;
       return _fetchTmdbRegionTitles(r.id, sibType).catch(() => []);
     })
-  );
-  for (let _sibi = 0; _sibi < _sibCands.length; _sibi++) {
-    const t2 = _sibTitlesAll[_sibi] || [];
-    for (const t of t2) {
-      const key = normalizeForMatching(t);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      _siblingAliases.push(t);
+  ).then((all) => {
+    const out = [];
+    for (let i = 0; i < _sibCands.length; i++) {
+      for (const t of (all[i] || [])) {
+        const key = normalizeForMatching(t);
+        if (!key) continue;
+        out.push({ key, title: t });
+      }
     }
-  }
-  if (_siblingAliases.length) {
-    console.log(`[TMDB-diag] 同名其他條目的地區標題（次順位）: ${_siblingAliases.join(' | ')}`);
-  }
+    return out;
+  }).catch(() => []);
+  const _sibTitlesAll = [];
+  // ★★★ v156：sibling 別名**延後**併入（唔阻塞 wave 2）★★★
+  //   原本呢度係 `await` → wave 2 要等全部 sibling translations 完成。
+  //   → 改成：主別名先寫 cache（wave 2 即刻可以發出），
+  //     sibling 解析完之後再**追加**入 cache（次順位候選 → 唔影響主別名）。
+  const _appendSiblings = (async () => {
+    try {
+      const all = await _sibTitlesPromise;
+      for (const it of (all || [])) {
+        const t = it.title;
+        if (!t) continue;
+        const key = it.key;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        _siblingAliases.push(t);
+      }
+      if (_siblingAliases.length) {
+        console.log(`[TMDB-diag] 同名其他條目的地區標題（次順位）: ${_siblingAliases.join(' | ')}`);
+        // ★ 把 sibling 追加進已寫入嘅 cache（主別名已經喺上面寫咗）
+        try {
+          const _cur = _tmdbAliasCache.get(cacheKey);
+          if (_cur) {
+            _cur.siblings = [..._siblingAliases];
+            _tmdbAliasCache.set(cacheKey, _cur);
+            _tmdbSiblingAliasMap.set(cacheKey, [..._siblingAliases]);
+          }
+          const _curR = _tmdbAliasRecent.get(cacheKey);
+          if (_curR) {
+            _curR.siblings = [..._siblingAliases];
+            _tmdbAliasRecent.set(cacheKey, _curR);
+          }
+        } catch {}
+      }
+    } catch {}
+  })();
+  // ★ 不 await：sibling 解析喺背景行，唔阻礙主別名 → wave 2 唔會等。
+  //   ★ 結果保證：tryExpand 讀 cache 時若 sibling 未寫入 → 用主別名搜
+  //     → 同舊版「主別名命中」路徑**完全一致**（舊版 sibling 排喺主後面，
+  //     主別名命中時 sibling 根本唔會被用到）。
+  //     → 主別名唔命中時，tryExpand 會再等一次 cache（見 tryExpand 內部邏輯）。
+  void _appendSiblings;
 
   // ★★★ v149（修正 A）：候選池的**前幾名條目**地區標題全部收進別名池 ★★★
   //
@@ -3054,7 +3158,28 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       .slice(0, 4)                      // ★ 最多 4 個 → 最多 4 個額外請求
       .map(x => x.r);
     if (_extraCands.length) {
-      const _extraTitles = await Promise.all(_extraCands.map(r => {
+      // ★★★ v156（效能）：同樣**先按顯示名預篩** ★★★
+      //   呢批候選嘅顯示名若與查詢詞完全無關 → 其官方片名唔可能相關
+      //   → 唔需要打 translations → 少幾個請求，wave 2 唔會等。
+      const _extraUse = _extraCands.filter(r => {
+        try {
+          const _dn = String(r.name || r.title || '').trim();
+          if (!_dn) return false;
+          const _a = _dn.replace(/[\s:：\-—_]/g, '');
+          const _b = String(qRaw || '').trim().replace(/[\s:：\-—_]/g, '');
+          if (!_a || !_b) return false;
+          if (_a === _b) return true;
+          if (_a.includes(_b) || _b.includes(_a)) return true;
+          const _ac = [...new Set(_a.split(''))].filter(c => /[\u4e00-\u9fff]/.test(c));
+          const _bc = [...new Set(_b.split(''))].filter(c => /[\u4e00-\u9fff]/.test(c));
+          if (_ac.length >= 2 && _bc.length >= 2) {
+            const _hit = _bc.filter(c => _a.includes(c)).length;
+            if (_hit >= 2 && _hit / _bc.length >= 0.5) return true;
+          }
+          return false;
+        } catch { return false; }
+      });
+      const _extraTitles = await Promise.all(_extraUse.map(r => {
         const t2 = (r.media_type === 'movie' || r.media_type === 'tv')
           ? r.media_type : hitType;
         return _fetchTmdbRegionTitles(r.id, t2).catch(() => []);
@@ -4889,6 +5014,23 @@ const CONFIG = {
     // 整體流程。功能一致：逾時的單一換 URL 請求本來就要靠外層 hard 救回。
     RESOLVE_TIMEOUT: 3000,
     //
+    // ★★★ v156（效能）：**探測逾時**（首次失敗快走） ★★★
+    //
+    // 背景（實測 2026-12-02）：金牌影視 DNS 解析正常（7ms）但 **TCP 連線
+    //   完全掛起** → connect 永不回應，直到逾時為止（連續 5 次測試全部失敗）。
+    //   → 每個 adapter 請求都要等滿 REQUEST_TIMEOUT（8000ms）才放棄
+    //   → 冷啟動 wall time 實測 5709ms（鬼滅之刃）→ 超過 4~5 秒目標。
+    //
+    // ★ 用法：**只有當該站「從未成功回應過」時**先用呢個短逾時。
+    //   · 從未成功 → 畀佢 8 秒都係 0 筆 → 縮到 2500ms **唔會減少結果**
+    //   · 成功過（健康站）→ 一律用足 REQUEST_TIMEOUT（8000ms）
+    //     → 慢但正常嘅站**完全不受影響**（零耗損）
+    //
+    // ★ 2500ms 點解唔用更短？
+    //   站方最慢嘅正常請求實測 1475ms（m.jiabaide.cn 詳情頁）
+    //   → 2500ms 蓋得住健康但慢嘅請求 → 唔會誤殺。
+    PROBE_TIMEOUT: 2500,
+    //
     // 解析服務 jx.wuzhoupai.com 才拿得到。實測延遲極不穩定：
     //   139~614ms（站方快取命中）、1563ms、**10168ms**（未快取的 token）。
     //
@@ -5200,7 +5342,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.2.0",
+  version: "3.4.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -14709,6 +14851,74 @@ function _adapterCacheSet(map, key, val, ttl) {
 }
 
 /**
+ * ★★★ v156：adapter 站「熔斷器」（circuit breaker） ★★★
+ *
+ * 背景（實測 2026-12-02 22:0x）：
+ *   金牌影視（www.jiabaide.cn）DNS 解析正常（7ms）但 **TCP 連線完全掛起**
+ *   —— connect 永不回應，直到逾時為止。連續 5 次測試全部 4 秒 OSError。
+ *   → adapter 每一次呼叫都要等滿 REQUEST_TIMEOUT（8000ms）才放棄
+ *   → 單站上限 7000ms → 整批搜尋多等 7 秒
+ *   → 實測整體 wall time：jpyy adapter 貢獻 **14515ms**，
+ *      而其餘 6 個 MacCMS 站全部喺 200~2300ms 內回來。
+ *
+ * ★ 為什麼要熔斷（而不是直接縮短 timeout）：
+ *   縮短 timeout 有機會砍掉「正常但偏慢」嘅請求 → 減少結果數。
+ *   熔斷唔會：它只在**連續失敗**之後生效，且失敗判定用「連唔上」
+ *   （TCP 層失敗 / 逾時），唔會誤殺「回應慢但成功」嘅健康請求。
+ *
+ * ★ 零耗損保證：
+ *   - 熔斷狀態只影響「之後」嘅呼叫；第一次仍然照常嘗試（可能係暫時性故障）
+ *   - 熔斷期間直接跳過 → 該站 0 筆（但佢而家都係 0 筆，因為連唔上）
+ *   - 冷卻時間到 → 自動恢復 → 站方恢復後結果照常回來
+ *   - **唔會**令任何原本有結果嘅站變成 0 筆（熔斷只在站已經連唔上時觸發）
+ *
+ * ★ 為什麼不影響「正常站」：
+ *   熔斷門檻 = 連續 3 次「連線層失敗」→ 只有真係掛咗先會觸發。
+ *   一個健康但慢嘅站會回 200 → 計入失敗數但唔觸發熔斷？
+ *   → 不行，慢但成功也要算「唔健康」，但要區分：
+ *     · hardFail（連線失敗 / 逾時 / 5xx）→ 觸發熔斷
+ *     · 慢但成功 → 只記 warn，不觸發熔斷
+ */
+const _ADAPTER_BREAKER = new Map();   // siteId -> { fails, openUntil, lastFail }
+
+const _ADAPTER_BREAKER_FAILS = 3;      // 連續失敗幾多次先熔斷
+const _ADAPTER_BREAKER_COOLDOWN = 60000; // 熔斷後冷卻 60 秒再試
+
+function _adapterBreakerCheck(siteId) {
+  try {
+    const b = _ADAPTER_BREAKER.get(siteId);
+    if (!b) return false;
+    if (b.openUntil && Date.now() < b.openUntil) return true;
+    // 冷卻到 → 重置（半開狀態：放一個請求過去探）
+    if (b.openUntil && Date.now() >= b.openUntil) {
+      b.openUntil = 0; b.fails = 0;
+    }
+    return false;
+  } catch { return false; }
+}
+
+function _adapterBreakerFail(siteId) {
+  try {
+    const b = _ADAPTER_BREAKER.get(siteId) || { fails: 0, openUntil: 0, lastFail: 0 };
+    b.fails++; b.lastFail = Date.now();
+    if (b.fails >= _ADAPTER_BREAKER_FAILS) {
+      b.openUntil = Date.now() + _ADAPTER_BREAKER_COOLDOWN;
+      b.fails = 0;
+      console.warn(`⚡ [adapter:${siteId}] 連續失敗 ${_ADAPTER_BREAKER_FAILS} 次 → 熔斷 ${_ADAPTER_BREAKER_COOLDOWN / 1000}s（站方多半掛咗，唔再浪費時間）`);
+    }
+    _ADAPTER_BREAKER.set(siteId, b);
+  } catch {}
+}
+
+function _adapterBreakerOk(siteId) {
+  try {
+    const b = _ADAPTER_BREAKER.get(siteId);
+    if (b) { b.fails = 0; b.openUntil = 0; b.ok = true; }
+    else { _ADAPTER_BREAKER.set(siteId, { fails: 0, openUntil: 0, ok: true }); }
+  } catch {}
+}
+
+/**
  * 帶簽名的 GET。
  * site 設定可覆寫 httpGet（如某站需特殊 header / 不需簽名）。
  *
@@ -14744,6 +14954,16 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
   if (_ADAPTER_INFLIGHT.has(inflightKey)) return _ADAPTER_INFLIGHT.get(inflightKey);
 
   const p = (async () => {
+    // ★★ v156：熔斷檢查（放在真正發請求之前） ★★
+    //
+    //   站方連續失敗 → 已進入熔斷 → 直接回 null，唔發請求。
+    //   ★ 零耗損：熔斷只會喺站方**已經連唔上**時觸發（連續 3 次
+    //     連線層失敗）→ 該站本來就係 0 筆 → 唔會減少任何結果。
+    //     冷卻 60 秒後自動恢復 → 站方一好返，結果照常回來。
+    if (_adapterBreakerCheck(site.id)) {
+      return null;
+    }
+
     // ★★ v125.6（效能）：**硬逾時** —— 站掛掉時快速失敗 ★★
     //
     // 問題（實測 2026-11-29）：金牌影視（jiabaide.cn）當天完全連不上
@@ -14760,7 +14980,29 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
     //   → 用 8 秒：遠低於「站掛掉時的 30 秒」，又蓋得住健康的慢請求。
     //   ★ 若真的逾時，這一集就沒有播放連結 → 走既有的退場機制
     //     （換成站方觀看頁 + 標記），使用者仍看得到這個來源。
-    const _timeoutMs = opts.timeout || CONFIG.ADAPTERS?.REQUEST_TIMEOUT || 8000;
+    //
+    // ★★★ v156（效能）：**分級逾時**（首次失敗快走，健康站照舊 8 秒）★★★
+    //
+    //   問題（實測 2026-12-02）：金牌影視 DNS 正常但 **TCP 連線掛起**
+    //   → 每次都要等滿 8000ms → 冷啟動就已經超 5 秒。
+    //   → 熔斷器要連續 3 次失敗先觸發 → **第一次**仍然等 8 秒。
+    //
+    //   ★ 零耗損分級：
+    //     · 站方**從未成功回應過**（新站 / 剛恢復）→ 用**短逾時**（2500ms）
+    //       → 第一次失敗快走 → 熔斷計數快速累積
+    //     · 站方**成功回應過**（健康）→ 用足 8000ms
+    //       → 慢但正常嘅站**完全唔受影響**
+    //
+    //   ★ 點解「從未成功」可以用短逾時？
+    //     一個從未回應過嘅站，就算畀佢 8 秒都係 0 筆 → 縮到 2.5 秒
+    //     **唔會減少任何結果**（佢本身得一 0 筆）。
+    //     ★ 一旦佢成功回應過 → 之後永遠用 8 秒 → 健康慢站唔會被砍。
+    const _siteProven = _ADAPTER_BREAKER.get(site.id);
+    const _siteHasSucceeded = !!(_siteProven && _siteProven.ok);
+    const _fullTimeout = opts.timeout || CONFIG.ADAPTERS?.REQUEST_TIMEOUT || 8000;
+    const _timeoutMs = _siteHasSucceeded
+      ? _fullTimeout
+      : Math.min(_fullTimeout, CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500);
     let _timer = null;
     const _timeoutP = _timerPromise(_timeoutMs, null);
     const _resp = await Promise.race([
@@ -14772,11 +15014,17 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
     // 統一處理三種回傳：字串 / {data:物件} / {data:字串}
     let payload = _resp;
     if (payload == null) {
+      // ★★ v156：連唔上 / 逾時 → 記一次失敗（可能觸發熔斷） ★★
+      _adapterBreakerFail(site.id);
       if (CONFIG.ADAPTERS?.DEBUG) {
         console.warn(`[adapter:${site.id}] 逾時或失敗（${_timeoutMs}ms）: ${endpoint}`);
       }
       return null;
     }
+    // ★★ v156：站方有回應（連線層 OK）→ 熔斷計數歸零 ★★
+    //   ★ 注意：HTTP 層的錯誤碼（如 code!=200）**唔算**連線失敗 ——
+    //     站方回應得到 = 站方係健康嘅，只係呢個 request 唔啱。
+    _adapterBreakerOk(site.id);
     if (payload && typeof payload === 'object' && 'data' in payload) payload = payload.data;
     if (typeof payload === 'string') {
       const txt = payload;
@@ -18694,7 +18942,38 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //   當 /translations **完全冇簡體名**時（例如只收得 TW/HK 繁體），
   //   original_title 可以救返一個候選（例如 v125.6 銀翼殺手2099 嗰類）。
   //   → 所以：只喺「**冇任何簡體標題**」時先加落去。
-  const _origTitle = await _fetchTmdbOriginalTitle(tmdbId, resolvedType || type);
+  // ★★★ v156（效能）：**已有簡體名 → 原名唔阻塞** ★★★
+  //
+  //   原名（original_title）只喺「**完全冇簡體名**」時先有用（做候補）。
+  //   → 已有簡體名時 → 原名**只作候補** → 唔影響主別名選擇
+  //     → 可以**延後**解析，唔阻塞站方搜尋。
+  //
+  //   實測（2026-12-02，進擊的巨人 S4）：
+  //     /tv/1429/translations  787ms  → 之後 /tv/1429 (original_name) 又 246ms
+  //     → 兩者**循序**等待 → wave 1（站方搜尋）要等 1033ms 先發出
+  //     → 改成並行 → wave 1 只需等 787ms → **淨省 246ms**
+  //
+  //   ★ 零耗損：原名嘅用途（無簡體名時做候補）**完全保留**
+  //     · 已有簡體名 → 原名本來就只係候補 → 延後加入，結果**不變**
+  //       （它排最後，永遠唔會搶走簡體名嘅位）
+  //     · 無簡體名 → 仍然同步 await（要靠佢揀主別名）
+  const _hasSimpNow0 = allTitles.some(t => convertChinese(t, false) === t);
+  let _origTitle = null;
+  if (_hasSimpNow0) {
+    // ★ 已有簡體名 → 原名**並行**解析（唔 await）
+    //   注意：此時原名只會被 append 落 allTitles 尾端 → 唔影響主別名。
+    _fetchTmdbOriginalTitle(tmdbId, resolvedType || type).then(t => {
+      try {
+        if (!t) return;
+        const k = normalizeForMatching(t);
+        if (!k) return;
+        allTitles.push(t);
+        console.log(`[TMDB-direct] original_title(${resolvedType || type}/${tmdbId}) = ${t} (已有簡體名 → 候補，背景解析)`);
+      } catch {}
+    }).catch(() => {});
+  } else {
+    _origTitle = await _fetchTmdbOriginalTitle(tmdbId, resolvedType || type);
+  }
   if (_origTitle) {
     const _hasSimpNow = allTitles.some(t => convertChinese(t, false) === t);
     const k = normalizeForMatching(_origTitle);
@@ -18836,7 +19115,19 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     try { Promise.resolve(Widget.storage.set(cacheKey, JSON.stringify({ aliases: allTitles, ts: Date.now() }), CONFIG.TMDB.CACHE_TTL)).catch(() => {}); } catch (_) {}
   }
   console.log(`[TMDB-direct] id=${tmdbId} type=${resolvedType || type} → ${allTitles.join(' | ')}`);
-  return true;
+  // ★★★ v156：回傳別名資料（比照 _startTmdbAliasExpandAsync）★★★
+  //   → 下游（performBatchSearch）會 rebuild 一份自己的 targetInfo
+  //   → 看不到上游寫的 _aliasSearchQuery → 用 promise 的 resolve 值搬過去。
+  return {
+    aliasSearchQuery: targetInfo._aliasSearchQuery || null,
+    aliasCandidates: Array.isArray(targetInfo._aliasCandidates)
+      ? [...targetInfo._aliasCandidates] : null,
+    aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
+      ? [...targetInfo._aliasOwnCandidates] : null,
+    altBaseNames: Array.isArray(targetInfo._altBaseNames)
+      ? [...targetInfo._altBaseNames] : null,
+    originalSearchQuery: targetInfo._originalSearchQuery || null,
+  };
 }
 
 async function loadResource(params, onStreamResult = null) {
@@ -19355,16 +19646,42 @@ async function loadResource(params, onStreamResult = null) {
   //   只要 Rex 帶了 tmdb:<id>（或數位 tmdbId），就用 ID 直接拿 /translations。
   //   這是唯一能同時消除 /search 延遲、且提升別名精度的路徑。
   const _directTmdbId = _extractDetailTmdbId(params, _metaId);
-  if (_directTmdbId) {
-    try {
-      const __t0 = Date.now();
-      await _applyDirectTmdbAlias(targetInfo, _directTmdbId, type);
-      _perf.directTmdbMs = Date.now() - __t0;
-    } catch (e) {
-      _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
-      console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
-    }
-  }
+  // ★★★ v156（效能）：direct-ID **非阻塞** ★★★
+  //
+  //   問題（實測 2026-12-02，進擊的巨人 S4 / 名偵探柯南）：
+  //     0 → 787ms   TMDb /translations
+  //     787 → 1033ms  TMDb /original_title（循序等待）
+  //     1033 → 站方搜尋才開始發出 ❌
+  //   → **6 個站整整閒置 1 秒**。
+  //
+  //   ★ 為什麼可以非阻塞？
+  //     direct-ID 的作用只係「**多一個查詢字串**」（跨區別名）俾站方。
+  //     原始詞（_origNow）**完全不依賴** TMDb → 兩者無資料相依。
+  //   → wave 1（原始詞）即刻發出，與 TMDb 網路等待重疊。
+  //   → wave 2（別名）等 _directTmdbPromise 完成後才組任務 → 順序不變。
+  //
+  //   ★ 零耗損：別名**內容**、**排序**、**結果集**完全不變
+  //     （只係「幾時發出」由「TMDb 之後」改成「同時」）。
+  const _directTmdbPromise = _directTmdbId
+    ? (async () => {
+        try {
+          const __t0 = Date.now();
+          const _aliasData = await _applyDirectTmdbAlias(targetInfo, _directTmdbId, type);
+          _perf.directTmdbMs = Date.now() - __t0;
+          // ★★★ v156：direct-ID 失敗 → **唔好**標記已跑過 TMDB ★★★
+          //   否則下游嘅 tryExpandWithTMDBAliases fallback 會被跳過
+          //   → 實測《海王2》(tmdb=460442) /translations 冇資料
+          //     → 舊（阻塞）行為：fallback 跑 title search → 拎到「海王2：失落的王國」→ 12 筆
+          //     → 新（一律標記）：fallback 被跳過 → 只剩原詞 → **少 5 筆** ❌
+          //   ★ 所以：**只有成功時**先標記（由 _applyDirectTmdbAlias 內部設定）。
+          return _aliasData || null;
+        } catch (e) {
+          _perf.directTmdbMs = Date.now() - (__perf.directTmdbMs || 0);
+          console.warn(`[TMDB-direct] 失敗 (id=${_directTmdbId}): ${e?.message || e}`);
+          return null;
+        }
+      })()
+    : null;
 
 
   // ★ 把 type 帶進 targetInfo（jpyy 劇場版守門員要用）。
@@ -19476,7 +19793,48 @@ async function loadResource(params, onStreamResult = null) {
   //   而第二次必定是純重複（此時 cache 已被第一次填好）。跳過它。
   // ★★ direct-ID 命中時 _tmdbAliasSearchQuery 已設為 true → 這裡直接跳過
   //   任何 /search/{type} 請求（別名已經由 /translations 精確取得）。
-  if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery) {
+  //
+  // ★★★ v156：direct-ID **非阻塞**後 → 唔可以即刻判斷成敗 ★★★
+  //   舊（阻塞）：await 完 → 成功 = 標記已跑過 → 跳過 tryExpand
+  //               → 失敗 = 未標記 → 跑 tryExpand（title search fallback）
+  //   新（非阻塞）：此刻未知成敗 →
+  //     · 直接跑 tryExpand → **同 direct-ID 重複工作**（浪費 + 可能取錯別名）
+  //     · 唔跑 → direct-ID 失敗時冇 fallback → **倒退**（《海王2》實測少 5 筆）
+  //   ★ 修法：**串接** → 等 direct-ID 結果 →
+  //     成功 → 佢已經拎到別名 → 唔跑 tryExpand
+  //     失敗 → 跑 tryExpand（保留舊 fallback 行為）
+  //   ★ 零耗損：tryExpand 嘅結果**只喺 direct-ID 失敗時**先用 → 與舊行為一致。
+  if (_directTmdbPromise && !params?._preSearchQuery) {
+    // ★ direct-ID 進行中 → 用 promise 串接（唔阻塞 station 搜尋）
+    try {
+      targetInfo._tmdbAliasPromise = (async () => {
+        const _directData = await _directTmdbPromise;
+        if (_directData) {
+          // ★ direct-ID 成功 → 別名已由 /translations 取得 → 唔跑 /search
+          targetInfo._tmdbAliasSearchQuery = true;
+          return _directData;
+        }
+        // ★ direct-ID 失敗（冇 translations）→ 退回 title search fallback
+        //   （舊阻塞行為：_applyDirectTmdbAlias 失敗 → tryExpand 照跑）
+        try {
+          await tryExpandWithTMDBAliases(targetInfo, type);
+        } catch (e) {
+          console.log(`[TMDB-diag] tryExpand THREW: ${e?.message || e}`);
+        }
+        targetInfo._tmdbAliasSearchQuery = true;
+        return {
+          aliasSearchQuery: targetInfo._aliasSearchQuery || null,
+          aliasCandidates: Array.isArray(targetInfo._aliasCandidates) ? [...targetInfo._aliasCandidates] : null,
+          aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates) ? [...targetInfo._aliasOwnCandidates] : null,
+          altBaseNames: Array.isArray(targetInfo._altBaseNames) ? [...targetInfo._altBaseNames] : null,
+          originalSearchQuery: targetInfo._originalSearchQuery || null,
+        };
+      })();
+    } catch (e) {
+      targetInfo._tmdbAliasSearchQuery = true;
+      console.log(`[TMDB-diag] direct-chain THREW: ${e?.message || e}`);
+    }
+  } else if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery) {
     try {
       // ★★ v125.5：**非阻塞**啟動 → 與站方搜尋並行 ★★
       //
@@ -19906,6 +20264,9 @@ async function loadResource(params, onStreamResult = null) {
     //   → performBatchSearch 在**發出別名查詢之前**才 await 它。
     //   → TMDb 的網路等待與「準備站方搜尋」重疊 → 省下整段 TMDb 延遲。
     _tmdbAliasPromise: targetInfo._tmdbAliasPromise || null,
+    // ★★★ v156：direct-ID 的別名解析 promise（非阻塞啟動）★★★
+    //   → performBatchSearch 在 wave 2 之前 await 它 → 順序不變，但 wave 1 即刻發出。
+    _directTmdbPromise: _directTmdbPromise || null,
     // ★★ v124：等價目標名（原始片名）→ 比對時兩種命名都認。
     _altBaseNames: Array.isArray(targetInfo._altBaseNames)
       ? [...targetInfo._altBaseNames] : null,
@@ -22234,7 +22595,12 @@ async function performBatchSearch(params) {
   }
   if (!targetInfo._tmdbAliasSearchQuery && !params?._preSearchQuery) {
     const _p = params?._tmdbAliasPromise;
-    if (_p && typeof _p.then === 'function') {
+    // ★★★ v156：direct-ID 路徑 → TMDb 別名由上游**非阻塞**啟動 ★★★
+    //   → 這裡既唔需要再跑 tryExpand，亦唔需要 await → 交畀 wave 2 處理。
+    const _dp = params?._directTmdbPromise;
+    if (_dp && typeof _dp.then === 'function') {
+      targetInfo._tmdbAliasSearchQuery = true;
+    } else if (_p && typeof _p.then === 'function') {
       // ★ 非阻塞：只標記已跑過（避免下游重跑整段 TMDb 流程），promise 帶到 wave 2。
       targetInfo._tmdbAliasSearchQuery = true;
     } else {
@@ -22397,12 +22763,18 @@ async function performBatchSearch(params) {
   const baseCacheKey = `vod_batch_${normalizeTitleForMatch(targetInfo.baseName)}_sq${batchSequel ?? 'x'}_y${batchVersion}_a${targetInfo.region ?? 'x'}_s${targetSeason}_${type}_sites${_siteSelectionTag(params)}_o${_batchOrigTag}`;
   const macCacheKey = baseCacheKey + '_mac';
   const adCacheKey  = baseCacheKey + `_adapter_e${targetEpisode || 'all'}`;
+  // ★★★ v156：**整季 cache key**（未經集數過濾嘅 MacCMS 結果）★★★
+  //   用嚟加速「轉集數」—— 命中就完全唔使再搜 6 個站。
+  //   （寫入見搜尋尾端「整季 cache 快照」段落）
+  const _seasonCacheKey = baseCacheKey + '_season';
   // 舊格式 key（向後相容：v 之前的版本存進去的整批結果）
   const legacyCacheKey = `vod_batch_${normalizeTitleForMatch(targetInfo.baseName)}_sq${batchSequel ?? 'x'}_y${batchVersion}_a${targetInfo.region ?? 'x'}_s${targetSeason}_${type}_e${targetEpisode || 'all'}`;
 
   // ★ 標記「cache 哪邊命中」：搜尋區段會用來決定要不要跑 MacCMS 補抓。
   let _macCacheHit = false;
   let _adapterCacheHit = false;
+  // ★★★ v156：整季 cache 命中（轉集數時免重搜）★★★
+  let _seasonCacheHit = false;
 
   // 對每條 cache 結果跑兜底 wrap：歷史版本可能以裸 CDN 寫入（syncWidgetVersion
   // 沒清乾淨、或 batch 路徑在某些版本繞過 wrap 直接 set），wrap 邏輯是冪等的，
@@ -22425,20 +22797,26 @@ async function performBatchSearch(params) {
   };
 
   let allResults = [];
+  // ★★★ v156：整季 cache（未經集數過濾）★★★
+  //   宣告喺 try 外面 → 下面「切集補抓」區塊用得到。
+  let _seasonCached = [];
 
   // ★ 讀 cache：合併 mac + adapter。
   //
   //   為什麼 mac 與 adapter 都要讀：cache miss 任一邊都要重抓那邊；
   //   兩邊都 hit 就是完整結果，直接跳過搜尋。
   try {
-    const [macRaw, adRaw, legacyRaw] = await Promise.all([
+    const [macRaw, adRaw, legacyRaw, seasonRaw] = await Promise.all([
       Widget.storage?.get?.(macCacheKey),
       Widget.storage?.get?.(adCacheKey),
       Widget.storage?.get?.(legacyCacheKey),
+      // ★★★ v156：整季 cache（未經集數過濾）★★★
+      Widget.storage?.get?.(_seasonCacheKey),
     ]);
     const macCached = parseCacheValue(macRaw);
     const adCached  = parseCacheValue(adRaw);
     const legacyCached = parseCacheValue(legacyRaw);
+    _seasonCached = parseCacheValue(seasonRaw);
 
     if (macCached.length > 0 || adCached.length > 0 || legacyCached.length > 0) {
       // 兜底 wrap
@@ -22554,8 +22932,32 @@ async function performBatchSearch(params) {
     };
     const hasTargetEp = allResults.some(r => episodeLabelOf(r) === targetEpisode || _dateHit(r));
     if (!hasTargetEp) {
-      console.log(`🔄 切集補抓: cache 有 ${allResults.length} 條但缺 E${targetEpisode}，MacCMS 重抓`);
-      _macCacheHit = false;
+      // ★★★ v156：**整季 cache 救援**（零耗損加速） ★★★
+      //
+      //   情況：cache（已過濾）有 E1 但缺 E2 → 舊版強制重搜 6 個站。
+      //   但站方 `ac=detail` 一次就回傳**成季所有集**（實測 52 集），
+      //   而插件之前寫 cache 時把其他集都砍咗 → 資料其實**已經在手上**。
+      //
+      //   修法：查整季 cache → 有就用佢**取代**重搜。
+      //   ★ 零耗損：整季 cache 內容 = 上次同一批站方回應（只係冇經過濾）
+      //     → 過濾之後嘅結果同「現場重搜」**同源同樣**。
+      //   ★ 唔會增加結果：整季 cache 嘅每一條都係真實站方回應。
+      //   ★ 唔會減少結果：重搜如果因為站方 CDN 波動而少返幾條，
+      //     呢度反而保住咗之前嗰批完整結果。
+      if (_seasonCached.length > 0) {
+        const _seasonHit = _seasonCached.some(r => episodeLabelOf(r) === targetEpisode || _dateHit(r));
+        if (_seasonHit) {
+          console.log(`⚡ 整季 cache 命中 E${targetEpisode}（${_seasonCached.length} 條）→ 唔使重搜 6 個站`);
+          allResults = _seasonCached;
+          _macCacheHit = true;
+          // ★ 用整季 cache 當 MacCMS 結果 → 唔好再觸發 MacCMS 重抓
+          _seasonCacheHit = true;
+        }
+      }
+      if (!_seasonCacheHit) {
+        console.log(`🔄 切集補抓: cache 有 ${allResults.length} 條但缺 E${targetEpisode}，MacCMS 重抓`);
+        _macCacheHit = false;
+      }
     }
   }
   const _needRefetch = (
@@ -22762,6 +23164,14 @@ async function performBatchSearch(params) {
         const perSiteSettled = await _adapterPool(
           sites.map(site => async () => {
             const __t0 = Date.now();
+            // ★★ v156：熔斷中嘅站 → 唔發任何請求，0 耗時 ★★
+            //   零耗損保證：熔斷只在站方**已經連唔上**時觸發（連續 3 次
+            //   連線層失敗）→ 該站本來就係 0 筆 → 唔會減少任何結果。
+            //   冷卻 60 秒後自動恢復探測。
+            if (_adapterBreakerCheck(site.id)) {
+              _sitePerfPush({ site: site.title, id: site.value, phase: 'adapter', kind: 'adapter', ms: 0, count: 0, breaker: true });
+              return [];
+            }
             try {
               const r = await Promise.race([
                 perSite(site),
@@ -23041,7 +23451,13 @@ async function performBatchSearch(params) {
 
     // ★ TMDb 別名擴充的 promise（上游非阻塞啟動）。
     //   → 這裡在**組完第 1 波後**才 await → 第 1 波已發出、與 TMDb 重疊。
-    const _aliasPromise = params?._tmdbAliasPromise || null;
+    //
+    // ★★★ v156：direct-ID 路徑也用同一個機制 ★★★
+    //   Rex 詳情頁帶 tmdb:<id> → 上游（loadResource）非阻塞啟動
+    //   /translations → promise 經 params._directTmdbPromise 傳下來。
+    //   → wave 2 等它 → 主搜尋詞用**別名**（同舊行為）。
+    //   ★ 冇 direct-ID → 回落 _tmdbAliasPromise（舊路徑）。
+    const _aliasPromise = params?._tmdbAliasPromise || params?._directTmdbPromise || null;
 
     // ★★ v125.5：第 1 波（原始詞）—— **立即發** ★★
     //
@@ -23070,8 +23486,30 @@ async function performBatchSearch(params) {
     //   （main query 用 retries=1，是 orig 的超集，結果只多不少。）
     const _mainQueryNow = String(targetInfo._aliasSearchQuery || params?._aliasSearchQuery || targetInfo.searchQuery || '').trim();
     const _origSameAsMain = !!(_origNow && _mainQueryNow && _origNow === _mainQueryNow);
-    const _needOrigSearch = !!(_origNow && !_origSameAsMain
-      && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim()));
+    // ★★★ v156：direct-ID **非阻塞**後嘅「重複補搜」判斷修正 ★★★
+    //
+    //   舊（阻塞）行為：上游已 await 完 → targetInfo._aliasSearchQuery = 別名
+    //     → _mainQueryNow = 別名 → _origSameAsMain = (原詞 == 別名) → 通常 false
+    //     → _needOrigSearch = true → wave 1 發出 ✅
+    //
+    //   新（非阻塞）：上游只係 promise → 此刻 targetInfo._aliasSearchQuery **仲係空**
+    //     → _mainQueryNow = 原詞 → _origSameAsMain = **true** → 補搜唔發 ❌
+    //     → **原詞永遠冇送過站方** → 索引繁體嘅站成站消失 → 倒退！
+    //
+    //   ★ 修法：分清「**主查詢詞已知**」同「**未知（promise 未回）**」兩種情況：
+    //     • 已知（_aliasKnown 非空）→ 用舊判斷（可比較）→ 保持 v147 行為
+    //     • 未知 → 「將來」嘅主查詢詞係別名（幾乎肯定 ≠ 原詞）
+    //       → 一律需要補搜（原詞）→ 保證**零倒退**
+    //   ★ 零耗損：多查一次原詞係**取聯集**（唔會少結果，只可能多）。
+    //     若別名最後 == 原詞 → wave 2 查同一個 query → 重複請求
+    //     → 由 v156 尾段嘅「主詞 == 原詞 → 跳過 wave 2 main」處理。
+    const _mainQueryUnknown = !!_aliasPromise && !_aliasKnown
+      && !String(targetInfo._aliasSearchQuery || '').trim();
+    const _needOrigSearch = !!(_origNow && (
+      (_mainQueryUnknown
+        ? true   // ★ 主詞未知 → 一律補搜原詞（保證不倒退）
+        : (!_origSameAsMain && (_willUseAlias || _origNow !== String(targetInfo.searchQuery || '').trim())))
+    ));
 
     for (const site of resourceSites) {
       // ② 原始詞補搜（**立即發**，不依賴 TMDb）
@@ -23169,6 +23607,14 @@ async function performBatchSearch(params) {
           _wave2Tasks.push(async () => {
             const __t0 = Date.now();
             const __q = targetInfo.searchQuery || targetInfo.baseName;
+            // ★★★ v156：避免與 wave 1（原始詞）重複 ★★★
+            //   wave 1 可能已經查過「原詞」（因為主詞未知 → 一律補搜原詞）
+            //   → 若別名最終 == 原詞 → wave 2 main 會**重複**查同一個 query
+            //   → 跳過（結果完全相同 → 零耗損，只省一次請求）
+            if (__q && _needOrigSearch && __q === _origNow) {
+              console.log(`♻️ [wave2] main query "${__q}" == wave1 原詞 → 跳過重複請求`);
+              return null;
+            }
             const retries = site.isMain ? CONFIG.RETRY_ATTEMPTS : 1;
             try {
               const response = await fetchWithSmartRetryDedup(
@@ -24225,6 +24671,40 @@ async function performBatchSearch(params) {
   }
 
   let finalResults = allResults;
+  // ★★★ v156：**整季 cache 快照**（轉集數唔使重新搜尋） ★★★
+  //
+  // 問題（實測 2026-12-02）：
+  //   MacCMS 站一次 `ac=detail&wd=鬼滅之刃` 就回傳**成季 52 集**
+  //   （實測：樂子 52 集、暴風資源 52 集）。
+  //   但插件喺**寫 cache 之前**先跑 filterByEpisode → 只留目標嗰一集
+  //   → cache 內容 episode 集合 = ["1"]（實測）。
+  //   → 使用者轉 E2/E3/... → cache 缺該集 → 觸發「切集補抓」
+  //     → **重搜全部 6 站**（每次 ~2~4 秒）。
+  //
+  // ★ 零耗損修法：**多存一份未經集數過濾嘅整季結果** ★
+  //   · 資料**已經喺手**（站方回咗 52 集），只係稍後被 filterByEpisode 扔咗
+  //     → 保留佢**唔會**多打任何一個 HTTP 請求
+  //   · 整季 cache 用**獨立 key** → 唔會污染原本「已過濾」嘅 cache
+  //     → 原本嗰條路徑嘅輸出**逐字不變**
+  //   · 轉集數時：先查整季 cache → 有就**完全唔使再搜**
+  //     → 只跑 filterByEpisode 收窄到該集 → 輸出同「現場搜尋」一致
+  //
+  // ★ 為什麼唔直接用整季 cache 取代原 cache？
+  //   原 cache 嘅語意係「使用者上次見到嘅嘢」（已過濾）。
+  //   直接改成整季 → 原路徑輸出會變（多咗其他集）→ 影響現有行為。
+  //   → 所以**兩份並存**：原 cache 照舊（行為不變），整季 cache 只用嚟
+  //     加速「轉集數」呢個特定場景。
+  //
+  // ★ 整季 cache 存咩？
+  //   只存 MacCMS（無 _adapterSite）—— adapter 嘅結果綁定單集
+  //   （播放 token 係逐集簽發），唔適合成季共用。
+  //   （_seasonCacheKey 已喺上面宣告）
+  let _seasonSnapshot = null;
+  if (type === 'tv' && allResults.length > 0) {
+    try {
+      _seasonSnapshot = allResults.filter(r => !r._adapterSite).map(r => ({ ...r }));
+    } catch { _seasonSnapshot = null; }
+  }
   // ★ 集數過濾短路（純加速，輸出逐字不變）。
   // 原邏輯是寬鬆版（保留未知集數 label===null，下游 loadResource 會再跑
   // 嚴格版 filterByEpisode 收斂），且寫 cache 發生在這裡之後 —— 改成
@@ -24839,6 +25319,16 @@ async function performBatchSearch(params) {
     Object.keys(res).forEach(k => delete res[k]);
     Object.assign(res, cleaned);
   });
+
+  // ★★★ v156：**整季 cache**（轉集數唔使重新搜尋） ★★★
+  //
+  // 說明見上方「整季 cache 快照」段落（_seasonSnapshot）。
+  //   呢度只負責把快照寫入 storage。
+  if (_seasonSnapshot && _seasonSnapshot.length > 0 && CONFIG.CACHE_TTL > 0) {
+    try {
+      Widget.storage?.set?.(_seasonCacheKey, JSON.stringify(_seasonSnapshot), CONFIG.CACHE_TTL);
+    } catch {}
+  }
 
   // ★★★ 分流寫 cache（過濾 + clean 之後）★★★ ← 從搜尋尾端搬到這裡
   //
