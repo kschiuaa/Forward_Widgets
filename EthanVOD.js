@@ -4817,7 +4817,7 @@ const CONFIG = {
   //       → 搜尋時 cache 命中 → TMDb 請求數 = 0 → 延遲 = 0。
   //       實測：預熱後搜尋產生 **0** 個 TMDb 請求；不預熱則 2 個。
   //       預熱冪等（cache 命中 / in-flight 皆跳過）→ 不會重複打 TMDb。
-  WIDGET_VERSION: 154,
+  WIDGET_VERSION: 155,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5200,7 +5200,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.0.0",
+  version: "3.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -7374,6 +7374,12 @@ function extractEnhancedInfo(seriesName, srcItem = null, mediaType = null) {
     //   spin-off：target.type='tv' 但 candidate._siteTypeName='movie' →
     //   擋掉劇場版。MacCMS 站沒帶這個欄位 → null 不觸發守門員。
     _siteTypeName: srcItem?._siteTypeName || null,
+    // ★ v155：站方 vod_year（該條目嘅播出/上映年）
+    //   比 extractEnhancedInfo 由「片名」抽年份可靠：
+    //   片名冇年份時（「24小时：再活一天」）year 會係 null，
+    //   但站方 vod_year 通常就係該季首播年（2014 == TMDB S9 2014）。
+    //   比對層用呢個欄位做「副標題式候選」嘅年份閘。
+    _stationYear: (srcItem && srcItem.vod_year) ? Number(srcItem.vod_year) : null,
     // ★ v98：使用者輸入是否為「最終季型片名」★
     //   「零之使魔 FINAL」「仁医完结篇」「进击的巨人最终季」→ true
     //   baseName 已剝掉 marker（乾淨的系列名），這個旗標保留原始語意，
@@ -7660,6 +7666,23 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
   // Forward 透過 season=第二季 表達要第 N 季），從 targetInfo._expectedSequel
   // 補。沒有 season 參數時這個欄位是 undefined，行為等同舊版。
   const targetSequel = extractSequelNumber(targetInfo.rawName) ?? targetInfo._expectedSequel ?? null;
+  // ★★ v155：_expectedSequel 係「季別」，唔係「續集序號」 ★★
+  //
+  //   Forward 用 season=N 表達「我要第 N 季」，plugin 把它寫進
+  //   targetInfo._expectedSequel。但續集序號（第 N 部電影）係另一個概念：
+  //   「海王2」= 第 2 部電影，「權力遊戲 第8季」= 第 8 季（唔係第 8 部）。
+  //
+  //   舊版將兩者混用 → targetHasSequel = (targetSequelNorm >= 2) = true
+  //   → reverseShapeMismatch 對「冇數字序號嘅候選」一律判衝突殺掉。
+  //   實測（v154）：《24》第9季（TMDB tv/1973 S9，首播 2014-05-05）
+  //     站方命名為「24小时：再活一天」（副標題式，冇數字序號）
+  //     → 被殺 → 5 個站得返 1 個站有結果。
+  //
+  //   判準：序號純粹來自 season=（= _expectedSequel）而片名本身冇序號時，
+  //        該序號就係「季別」，唔應該參與續集序號判定。
+  const _targetSeqIsSeasonOnly = (extractSequelNumber(targetInfo.rawName) == null)
+    && targetInfo._expectedSequel != null
+    && targetInfo.seasonNumber === targetInfo._expectedSequel;
   // 候選序號：除了從檔名抓數字，也把「完结篇/完結篇/最终季/最終季」視為
   // 序號標記 —— 實機上「仁醫第二季」在電影天堂/非凡/樂子/愛蛋四個站的
   // 真實檔名都是「仁医完结篇」，沒有任何數字序號，只能靠這個副標題識別。
@@ -7712,7 +7735,8 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
   //   （有年份錨點）就會得到正確序號；若推導失敗則維持 null，
   //   這裡再放行一次，避免「target 有數字序號 + candidate 是 marker」
   //   被誤殺（例：target「仁医2」對 candidate「仁医完结篇」）。
-  const targetHasSequel = targetSequelNorm !== null && targetSequelNorm >= 2;
+  const targetHasSequel = targetSequelNorm !== null && targetSequelNorm >= 2
+    && !_targetSeqIsSeasonOnly;
   const reverseShapeMismatch = targetHasSequel &&
     (candidateSequel === null) && !candidateIsFinaleMark;
   const sequelShapeMismatch = (targetSequelNorm === null) && (candidateSequel !== null);
@@ -8230,7 +8254,52 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
           targetSequelNorm !== null && candidateSequel !== null &&
           targetSequelNorm === candidateSequel;
 
-        if (!sameWorkWithSubtitle) {
+        // ★★★ v155：副標題式候選放行 ★★★
+        //
+        //   背景：站方對「同一系列嘅某季」有兩種命名方式：
+        //     (a) 帶數字序號 —— 「進擊的巨人2」「權力的遊戲8」
+        //     (b) 副標題式   —— 「24小时：再活一天」「仁醫完結篇」
+        //   (b) 冇數字序號 → candidateSequel === null → 上面嗰個 gate
+        //   要求 candidateSequel !== null → 判定 spin_off → 殺掉。
+        //
+        //   實測（v154）：《24》第9季站方命名「24小时：再活一天」
+        //     （核心名「24小时」== target 核心名，首播年 2014 == TMDB S9 2014）
+        //     → 5 個站得返 1 個站有結果。
+        //   同樣受影響嘅有：名偵探柯南 S20（0→17 筆）、鬼滅之刃 S4（0→11）、
+        //   披荊斬棘 S5（10→21）、仁醫 S2（7→17）、海賊王 S10（0→6）等。
+        //
+        //   放行條件（四個全部成立）：
+        //     1. 候選係副標題式命名（含「：」/「:」）
+        //     2. 剝副標題後核心名 == target 核心名（同一系列）
+        //     3. 候選若明確標季 → 季別必須等於 target 季別
+        //        （無季別 → 放行，交由後續 filterBySequel 的年份規則判斷）
+        //     4. 候選年份（優先站方 vod_year）== target「該季首播年」
+        //        ★ 用該季年份而唔係全劇首播年：《24》全劇 2001，但 S9 = 2014。
+        //          用 2001 去比 S9 會殺掉正解；用 2014 先可以排除
+        //          「24小时：遗产」（2017，S8 作品）。
+        //   另外限制只適用於 TV/綜藝：電影冇「季別」概念，副標題往往
+        //   代表另一部作品（「哥斯拉：怪獸行星」= 2017 另一部電影）。
+        const _candHasSubtitle = /[：:]/.test(candidateInfo.rawName || '');
+        const _candSeasonNum = extractSequelNumber(candidateInfo.rawName);
+        const _candCoreMatch = candidateCoreForSub === targetCoreForSub;
+        const _seasonNumOk = (_candSeasonNum == null)
+          || (targetInfo.seasonNumber == null)
+          || (Number(_candSeasonNum) === Number(targetInfo.seasonNumber));
+        // 年份來源：優先站方 vod_year（該季播出年），冇先用片名抽年份。
+        const _candYear = (candidateInfo._stationYear != null) ? candidateInfo._stationYear
+          : ((candidateInfo.year != null) ? Number(candidateInfo.year) : null);
+        // target 側用「該季首播年」（_targetAirDate）而唔係全劇首播年。
+        const _tgtSeasonYear = (targetInfo._targetAirDate != null)
+          ? Math.floor(Number(targetInfo._targetAirDate) / 10000)
+          : ((targetInfo.year != null) ? Number(targetInfo.year) : null);
+        const _yearOk = (_candYear == null) || (_tgtSeasonYear == null)
+          || (Number(_candYear) === Number(_tgtSeasonYear));
+        const _isTvLike = !targetInfo.type
+          || targetInfo.type === 'tv' || targetInfo.type === 'variety';
+        const _subtitleSameWork = _isTvLike && _candHasSubtitle && _candCoreMatch
+          && _seasonNumOk && _yearOk;
+
+        if (!sameWorkWithSubtitle && !_subtitleSameWork) {
           return {
             match: false, type: 'spin_off', score: 0,
             similarity: similarity, seasonMatch: false,
