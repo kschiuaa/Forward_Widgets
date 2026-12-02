@@ -5342,7 +5342,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.4.0",
+  version: "3.5.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -9646,6 +9646,8 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
         const periodParts = new Map();   // `${period}|${part}` → epNumber
         const periodFirst = new Map();   // period → 第一集的 epNumber
         const periodSegCount = new Map(); // period → 該期共幾段
+        const _segCharOf = new Map();     // epNumber → 段序字（上/中/下）
+        const _segCharPartMap = new Map(); // period → [{seg, part, n}]（查詢端用）
         for (const ep of eps) {
           const n = Number(ep?.episode_number);
           if (!Number.isFinite(n) || n < 1) continue;
@@ -9660,17 +9662,75 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
             pm = nm.match(/第\s*(\d+)\s*期/);
             if (pm) {
               period = parseInt(pm[1], 10);
-              const pp = nm.match(/Part\s*(\d+)/i) || nm.match(/第\s*\d+\s*期\s*([上中下])/);
-              if (pp) {
-                if (pp[1] === '上') part = 1; else if (pp[1] === '中') part = 2; else if (pp[1] === '下') part = 3;
-                else part = parseInt(pp[1], 10);
-              }
+              // ★★ v156：段序（上/中/下）嘅抽取要兼容兩種 TMDb 命名慣例 ★★
+              //
+              //   慣例 A（《一飯封神》）：「第1期上：百厨集结…」
+              //     → 段序字**緊接**「期」→ 舊 regex 已支援
+              //     → 上=Part1 / 中=Part2 / 下=Part3（每期 3 段）
+              //
+              //   慣例 B（《披荊斬棘》S3）：「第1期：初舞台（上）」
+              //     → 段序字喺**片名尾巴**（中間有副標題）→ 舊 regex 抽唔到
+              //     → periodParts 冇對應 key → 跌返 periodFirst
+              //       → 「第1期 下」被當成 E1（錯）→ 點 E1 拎到 E2 嘅片
+              //
+              //   ★ 關鍵：兩種慣例嘅「上/中/下 → Part 序」**唔同**：
+              //     慣例 A 每期 3 段（上1 中2 下3）
+              //     慣例 B 每期 2 段（上1 下2）← 下 = Part **2**，唔係 3！
+              //     舊代碼寫死 下=3 → 慣例 B 一律錯位。
+              //
+              //   ★ 修法：唔再寫死對應關係 → 抽到「期號 + 段序字」之後，
+              //     由**同一期內出現次序**決定 Part 序（見下方 segOrder 處理）。
+              //     咁樣 A/B 兩種慣例都自動正確。
+              const segCh = (() => {
+                // A 式：段序字緊接期字（第1期上 / 第 1 期上：…）
+                const m1 = nm.match(/第\s*\d+\s*期\s*([上中下])/);
+                if (m1) return m1[1];
+                // B 式：段序字喺片名尾巴（第1期：初舞台（上））
+                const m2 = nm.match(/([上中下])\s*[)）]\s*$/);
+                if (m2) return m2[1];
+                // C 式：段序字喺片名尾巴但冇括號（第1期：初舞台 上）
+                const m3 = nm.match(/([上中下])\s*$/);
+                if (m3) return m3[1];
+                return null;
+              })();
+              if (segCh) _segCharOf.set(n, segCh);
             }
           }
           if (Number.isFinite(period) && period > 0) {
             if (Number.isFinite(part) && part > 0) periodParts.set(`${period}|${part}`, n);
             if (!periodFirst.has(period) || n < periodFirst.get(period)) periodFirst.set(period, n);
             periodSegCount.set(period, (periodSegCount.get(period) || 0) + 1);
+          }
+        }
+        // ★★ v156：由「同一期內嘅出現次序」推導 Part 序 ★★
+        //   上/中/下 → Part 序 嘅對應關係唔固定（《一飯封神》3 段、《披荊斬棘》2 段），
+        //   所以唔寫死；改為：同一期內按集號升序，第 1 個出現嘅段 = Part 1，
+        //   第 2 個 = Part 2 …… 完全對齊 TMDb 自己嘅 Part 編號。
+        {
+          const byPeriod = new Map(); // period → [{ n, seg }]
+          for (const [n, seg] of _segCharOf.entries()) {
+            // 呢度要用返上面計出嘅 period
+            const nm2 = String(eps.find(e => Number(e?.episode_number) === n)?.name ?? '');
+            const pm2 = nm2.match(/第\s*(\d+)\s*期/);
+            if (!pm2) continue;
+            const p2 = parseInt(pm2[1], 10);
+            if (!Number.isFinite(p2) || p2 < 1) continue;
+            if (!byPeriod.has(p2)) byPeriod.set(p2, []);
+            byPeriod.get(p2).push({ n, seg });
+          }
+          for (const [p2, arr] of byPeriod.entries()) {
+            arr.sort((a, b) => a.n - b.n);
+            // 每種段序字（同一期內唔會重複）→ 按出現次序編 Part 序
+            const seen = new Set();
+            let k = 0;
+            for (const it of arr) {
+              if (seen.has(it.seg)) continue;
+              seen.add(it.seg);
+              k += 1;
+              periodParts.set(`${p2}|${k}`, it.n);
+            }
+            // 順帶記低「段序字 → Part 序」，令查詢端可以用站方嘅 上/中/下 對應
+            _segCharPartMap.set(p2, arr.map((it, i) => ({ seg: it.seg, part: i + 1, n: it.n })));
           }
         }
         // 再依日期分群、算同日期內的序位（依集數升序）
@@ -9689,7 +9749,7 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
         const data = { byDate, dates, periodParts, periodFirst, periodSegCount };
         _tmdbSeasonOrderCache.set(cacheKey, { data, ts: Date.now() });
         _tmdbPeriodMapCache.set(cacheKey, {
-          periodParts, periodFirst, periodSegCount, ts: Date.now()
+          periodParts, periodFirst, periodSegCount, segCharParts: _segCharPartMap, ts: Date.now()
         });
         console.log(`📅 TMDb 季序位表: S${sNum} ${eps.length} 集 / ${byDate.size} 個播出日` +
           `（${[...byDate.values()].filter(v => v.count > 1).length} 個同日多集日）`);
@@ -10369,11 +10429,25 @@ function _resolvePeriodToEpisode(baseName, season, period, segChar) {
     const key = `${base}|${sNum}|tv`;
     const m = _tmdbPeriodMapCache.get(key);
     if (!m || !m.periodParts) return null;
-    // 段序：上=1、中=2、下=3
+    // ★★ v156：段序字 → Part 序 唔再寫死（上=1/中=2/下=3）★★
+    //   《一飯封神》每期 3 段（上1 中2 下3），《披荊斬棘》每期 2 段（上1 下2）——
+    //   同一個「下」喺兩套片入面代表唔同嘅 Part 序 → 寫死就一定有一半錯。
+    //   改為用 TMDb 整季集名實測出嘅「段序字 → Part 序」對照（segCharParts）。
     let part = null;
-    if (segChar === '上') part = 1;
-    else if (segChar === '中') part = 2;
-    else if (segChar === '下') part = 3;
+    if (segChar) {
+      const scm = m.segCharParts && m.segCharParts.get ? m.segCharParts.get(period) : null;
+      if (Array.isArray(scm)) {
+        const hit = scm.find(x => x && x.seg === segChar);
+        if (hit && Number.isFinite(hit.part)) part = hit.part;
+      }
+      // ★ 冇對照表（舊快取 / TMDb 名稱冇段序字）→ 退回舊嘅寫死對應，
+      //   保持同 v155 一致嘅行為，唔會變差。
+      if (part == null) {
+        if (segChar === '上') part = 1;
+        else if (segChar === '中') part = 2;
+        else if (segChar === '下') part = 3;
+      }
+    }
     if (part != null) {
       const ep = m.periodParts.get(`${period}|${part}`);
       if (Number.isFinite(ep)) return ep;
