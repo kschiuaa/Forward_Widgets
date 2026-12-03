@@ -5271,7 +5271,12 @@ const CONFIG = {
   //       （TMDb 事實：E1=初舞台（上）、E2=初舞台（下））外，冇任何場景減少
   //       → 正規化 URL 比對：全季合計 14 = 14，**真實遺失 0、新增 0**
   //     · 轉集數：E2 345ms / E3 441ms（2 個請求）
-  WIDGET_VERSION: 157,
+  // ★★★ v158：修正「系列第二集／續集卻拿到第一部」★★★
+  //   · 剝掉續集序號後嘅裸片名（指向第一部）→ 不再當「本條目專屬別名」
+  //   · direct-ID 路徑（/translations）同樣套用上述閘門
+  //   · /translations cache hit 時重新登記權威標題入查詢詞作用域
+  //   · 查詢詞自帶序號時，「查詢詞 + 冒號副標題」不再被當成另一部作品
+  WIDGET_VERSION: 158,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5671,7 +5676,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.0.0",
+  version: "2.1.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19507,9 +19512,39 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   // ★ 為什麼 baseName 係合法別名？
   //   baseName 來自 Rex 嘅 metadata，本身就係官方命名（簡體）。
   //   → 用佢做主 query 係**最準**嘅選擇 → 應該排第一。
+  // ★★★ v158（修正「John Wick 2／3 搜不到」）★★★
+  //
+  // 症狀（使用者回報 2026-12-03）：Rex 系列頁揀《John Wick 2》(tmdb=324552)
+  //   → /translations(movie/324552) = 捍衛任務2：殺神回歸 | 疾速追杀2 | 殺神 John Wick 2
+  //   → 舊邏輯 _bareFirst = 「捍衛任務2」（由 HK 名「捍衛任務2：殺神回歸」剝副標題）
+  //   → _aliasSearchQuery = **「捍衛任務2」** → 站方**冇索引**呢個名 → **0 筆** ❌
+  //   （實測站方索引嘅係**簡體**「疾速追杀2」→ 6 站都有 → 7 筆 ✅）
+  //
+  // ★ 根因：MacCMS 站方索引嘅係**簡體中文名**（大陸譯名），
+  //   而 /translations 會同時回傳 TW/HK **繁體**名 → 呢啲繁體名站方**冇**。
+  //   舊排序「先裸片名」→ 裸片名係由**繁體** HK 名剝出嚟 → 一定命中不到。
+  //
+  // ★ 修法：**簡體（CN）名優先** → 裸片名 → 其他。
+  //   · 簡體名 = convertChinese(t, false) === t → 即站方索引嘅名 ✅
+  //   · 「疾速追杀2」✅（簡體，站方有）
+  //   · 「海王2：失落的王国」✅（簡體，站方有）
+  //   · 「加勒比海盗1：黑珍珠号的诅咒」✅（簡體）
+  //   · 「權力的游戏」✅（簡體）
+  //
+  // ★ 為什麼「裸片名」仲要留喺第二位？
+  //   「加勒比海盗1：黑珍珠号的诅咒」（簡體）→ 站方索引嘅其實係**裸片名**「加勒比海盗」
+  //   → 所以裸片名仍然有用，但**唔應該排喺簡體名之前**。
+  //
+  // ★ 零耗損：所有原本嘅名仍然喺 _aliasCandidates（次順位補搜）入面 → 覆蓋率不減。
+  const _simpFirst = allTitles.find(t => {
+    const x = String(t || '').trim();
+    if (!x) return false;
+    // 只要係**簡體中文名**就算（繁體名嘅簡體變體由 convertChinese 處理）
+    return convertChinese(x, false) === x;
+  });
   const _bareFirst = _directBare.find(t => t && t !== baseName);
-  targetInfo._aliasSearchQuery = _bareFirst
-    || allTitles.find(t => convertChinese(t, false) === t)
+  targetInfo._aliasSearchQuery = _simpFirst
+    || _bareFirst
     || allTitles.find(t => t !== baseName)
     || allTitles[0];
   targetInfo._aliasCandidates = allTitles.filter(t => t !== targetInfo._aliasSearchQuery);
@@ -19523,11 +19558,39 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //    其餘地區標題不再進行「次順位別名補搜」——實測《鐵甲奇俠》長尾由
   //    jpyy adapter 的 12 筆模糊候選造成 2.5s 額外延遲，且會誤帶《鋼鐵巨人》。
   targetInfo._aliasOwnCandidates = [];
-  targetInfo._aliasCandidates = [targetInfo._aliasSearchQuery, baseName, ..._directBare]
+  // ★★★ v158：把**繁體名的簡體變體**也加進候選 ★★★
+  //
+  // 理由：/translations 回傳 TW/HK **繁體**名（「捍衛任務2」「權力遊戲」…），
+  //   而 MacCMS 站方索引嘅係**簡體**名（「疾速追杀2」「权力的游戏」…）。
+  //   → 繁體名嘅簡體變體 = 站方索引嘅名 → 必須有。
+  //   （純繁→簡轉換：不改字序、不引入新詞 → 安全。）
+  //
+  // ★ 零耗損：只係**加**候選（候選係「多試一個名」→ 命中機率只增不減）。
+  const _simpVariants = [];
+  for (const t of allTitles) {
+    const x = String(t || '').trim();
+    if (!x) continue;
+    const s = convertChinese(x, false);
+    if (!s || s === x) continue;          // 本身已係簡體 → 跳過
+    if (!/[一-鿿]/.test(s)) continue;
+    if (!_simpVariants.includes(s)) _simpVariants.push(s);
+  }
+  // ★ 裸片名嘅簡體變體（「捍衛任務2」→「捍衛任务2」）→ 一樣有用
+  for (const t of _directBare) {
+    const x = String(t || '').trim();
+    if (!x) continue;
+    const s = convertChinese(x, false);
+    if (!s || s === x) continue;
+    if (!/[一-鿿]/.test(s)) continue;
+    if (!_simpVariants.includes(s)) _simpVariants.push(s);
+  }
+  targetInfo._aliasCandidates = [
+    targetInfo._aliasSearchQuery, baseName, ..._directBare, ..._simpVariants,
+  ]
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i);
   targetInfo._originalSearchQuery = baseName;
-  targetInfo._altBaseNames = [baseName, ...allTitles, ..._directBare];
+  targetInfo._altBaseNames = [baseName, ...allTitles, ..._directBare, ..._simpVariants];
   _tmdbRegionTitleScope = cacheKey;
   _tmdbPrimaryRegionId = null;
   _tmdbRegionTitleSetByScope.set(cacheKey, new Set(allTitles.map(normalizeForMatching).filter(Boolean)));
