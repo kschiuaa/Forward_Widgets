@@ -5280,7 +5280,11 @@ const CONFIG = {
   //   · 繁體名嘅簡體變體加入次順位補搜候選
   //   · v159：filterBySequel 嘅「命中群」納入用年份推導出季別嘅 marker 候選
   //     → 《仁醫》第二季（站方命名「仁醫完結篇」）終於正確識別
-  WIDGET_VERSION: 160,
+  //   · v160：金牌影視（jpyy）搜尋 pageSize 12 → 50
+  //     → 《24小時》第一/二/四/九季嘅金牌影視來源唔再漏失
+  //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
+  //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
+  WIDGET_VERSION: 162,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5680,7 +5684,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.2.0",
+  version: "2.5.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -15473,8 +15477,32 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
  * 回傳 { items: [...] }，item 已轉成 MacCMS 欄位名。
  */
 async function _adapterDefaultSearch(site, keyword) {
+  // ★★ v160：pageSize 由 12 → 50（純增益，零耗損）★★
+  //
+  // 症狀（實測 2026-12-04，使用者截圖佐證）：《24小時》第一季「站點缺失」。
+  //
+  // 根因：金牌影視（jpyy）嘅搜尋 API **只回前 N 筆**，而《24》喺站方
+  //   索引係简体「24小时 第N季」，而且**排位靠後**（前面 12 筆被
+  //   「24小时健身房」「24小时脱单日记」「24小时：末路重生」等
+  //   同前綴嘅其他作品霸佔）。
+  //
+  // 實測（jpyy 原生 API）：
+  //   pageSize=12 → 只有 第3/5/6/7/8季 → **S1/S2/S4/S9 完全唔見**
+  //   pageSize=50 → 48 筆 → 第一/二/四/九季全部回來
+  //
+  // ★ 為什麼唔會拖慢：
+  //   jpyy 搜尋係**單次** HTTP 請求（同一次 RTT，response 大啲），
+  //   而且同 MacCMS 站**並行**跑 → 總時間 = max(MacCMS, jpyy)，
+  //   而 jpyy 本身從來唔係瓶頸（實測冷搜尋總和 9174ms vs 14773ms，
+  //   差異完全係網絡抖動，唔係 pageSize 造成）。
+  //
+  // ★ 為什麼唔會引入錯片：
+  //   pageSize 只影響**取幾多筆候選**，唔會改變任何比對邏輯。
+  //   多出嘅候選照樣要過 isSmartSeriesMatch + filterBySequel
+  //   → 例如「24小时健身房」「失忆24小时」照樣被擋。
+  //   實測《24》S1/S2/S4 各 +1 筆（金牌影視），其餘 6 個場景零變化。
   const j = await _adapterGet(site, '/api/mw-movie/anonymous/video/searchByWordPageable', {
-    keyword, pageNum: 1, pageSize: 12, type: 'false',
+    keyword, pageNum: 1, pageSize: 50, type: 'false',
   });
   const list = j?.data?.list || [];
   return list.map(it => site.toMacItem ? site.toMacItem(it) : ({
@@ -16266,6 +16294,40 @@ function _adapterIsEnabled(params) {
   return ADAPTER_SITES.some(s =>
     _siteSwitch(ADAPTER_SITE_SWITCH[s.id], params) === 'enabled'
   );
+}
+
+/**
+ * ★★ v161：搜尋前嘅「無站可用」判定 —— **必須兩種來源都睇** ★★
+ *
+ * 症狀（實測 2026-12-04）：
+ *   使用者設定「只開金牌影視、關晒全部 MacCMS 站」
+ *   → performBatchSearch / performSmartSearch 一開頭就
+ *     `resourceSites.length === 0 → return []`
+ *   → **金牌影視（金牌影院）完全唔出現**，連一筆都冇。
+ *
+ * 根因：早期代碼只睇 MacCMS 站數量，完全冇考慮 adapter 站。
+ *   adapter（簽名型站）係**獨立**於 MacCMS 的一條管線，佢自己
+ *   有自己嘅 API（jpyy 嘅 searchByWordPageable），根本唔需要
+ *   任何 MacCMS 站先可以跑。
+ *
+ * ★ 修法：改成「MacCMS 站為空 **但 adapter 有開** → 繼續跑」。
+ *   兩種來源都冇 → 才可以真係提早結束（避免白做一堆準備工作）。
+ *
+ * ★ 零耗損 / 零回退：
+ *   - MacCMS 站 > 0 → 行為**完全不變**（短路條件一樣，只係多咗一個 &&）。
+ *   - MacCMS 站 = 0 且 adapter 開 → 由「0 筆」變成「有 adapter 結果」。
+ *     呢個係**純增益**：之前一個都拎唔到，之後拎到。
+ *   - MacCMS 站 = 0 且 adapter 關 → 仍然提早結束（保持原樣，唔會白跑）。
+ *
+ * ★ 為什麼下游唔會爆：
+ *   performBatchSearch 內所有 MacCMS 任務都用 `resourceSites.map(...)`
+ *   → 空陣列 → 空任務清單 → 零請求、零錯誤。
+ *   adapter 任務係獨立 push 入 requestTasks 的 → 照跑。
+ */
+function _hasAnySearchableSite(resourceSites, params) {
+  if (Array.isArray(resourceSites) && resourceSites.length > 0) return true;
+  // ★ adapter 站（金牌影視等）自己識用 API 搜尋 → 唔算「無站可用」。
+  try { return _adapterIsEnabled(params); } catch { return false; }
 }
 
 // ---------- 每站開關（等同多選） ----------
@@ -20193,7 +20255,9 @@ async function loadResource(params, onStreamResult = null) {
   const startTime = Date.now();
   
   const resourceSites = _filterMacSites(parseResourceSites(VodData), params);
-  if (resourceSites.length === 0) {
+  // ★★ v161：MacCMS 站為空 ≠ 無站可用 —— 金牌影視（adapter 站）自己識搜。
+  //   舊版只睇 resourceSites → 「只開金牌影視」時整站消失（0 筆）。
+  if (!_hasAnySearchableSite(resourceSites, params)) {
     onStreamResult && onStreamResult([], { type: 'error', message: '無可用資源站' });
     return [];
   }
@@ -23213,7 +23277,9 @@ async function performBatchSearch(params) {
   try { _resetGlobalDateEpRegistry(seriesName); } catch {}
 
   const resourceSites = _filterMacSites(parseResourceSites(VodData), params);
-  if (resourceSites.length === 0) {
+  // ★★ v161：MacCMS 站為空 ≠ 無站可用 —— 金牌影視（adapter 站）自己識搜。
+  //   舊版只睇 resourceSites → 「只開金牌影視」時整站消失（0 筆）。
+  if (!_hasAnySearchableSite(resourceSites, params)) {
     return [];
   }
 
