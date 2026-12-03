@@ -1890,6 +1890,45 @@ function _stripSeriesNumberFromTitle(title) {
  *
  * 回傳 true = 可安全當「本條目專屬」別名（可並行補搜）。
  */
+
+/**
+ * ★★★ v162：裸片名係咪指向「第一部」？ ★★★
+ *
+ * ★ 訊號來源（**零新增 HTTP 請求**）：
+ *   同一個 TMDb 條目嘅**所有地區標題**（already in allTitles / regionTitles）。
+ *   → 逐個抽續集序號：
+ *     · 全部都冇序號 → 呢個條目**冇序號資訊** → 唔能夠判定 → 保守當「第一部」✅
+ *     · 有序號且序號 == 1 → 呢個條目係**第一部** → 裸片名安全 ✅
+ *     · 有序號且序號 ≥ 2 → 呢個條目係**續集** → 裸片名指向第一部 → **唔安全** ❌
+ *
+ * 背景（實測 2026-12-04，查「阿凡達3」tmdb=83533）：
+ *   /translations(83533) = 阿凡达：火与烬(CN) | 阿凡達 3(HK) | 阿凡達：火與燼(TW)
+ *   → CN 名冇數字，但 **HK 名有「3」** → 條目係第三部
+ *   → 剝出裸名「阿凡达」= **第一部**嘅片名 → 唔可以當主別名
+ *
+ * ★ 為什麼安全：
+ *   - 零新增請求（用已經攞到嘅地區標題）
+ *   - 只影響「裸片名能否當**主**別名」，該名仍然留在候選池（次順位補搜）
+ *   - 只在**明確**有續集序號（≥2）時先擋 → 第一部 / 無序號嘅條目唔受影響
+ */
+function _bareNameIsUnsafeForEntry(bareName, allTitlesOfEntry) {
+  try {
+    const bare = String(bareName || '').trim();
+    if (!bare) return false;
+    const titles = Array.isArray(allTitlesOfEntry) ? allTitlesOfEntry : [];
+    let sawSeq = false;
+    for (const t of titles) {
+      const x = String(t || '').trim();
+      if (!x) continue;
+      let seq = null; try { seq = extractSequelNumber(x); } catch { seq = null; }
+      if (seq == null) continue;
+      sawSeq = true;
+      if (seq >= 2) return true;    // ★ 續集 → 裸名指向第一部 → 唔安全
+    }
+    return false;                   // 冇序號 or 全部係第一部 → 安全
+  } catch { return false; }
+}
+
 function _isStrippedSeriesNameSameWork(originalName, strippedName) {
   const orig = String(originalName || '').trim();
   const bare = String(strippedName || '').trim();
@@ -5684,7 +5723,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.5.0",
+  version: "1.5.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19555,7 +19594,12 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     if (_bareIsSameWork) {
       try {
         const b = _stripSeriesNumberFromTitle(orig);
-        if (b && b !== orig && !_directBare.includes(b)) _directBare.push(b);
+        if (b && b !== orig && !_directBare.includes(b)) {
+          // ★★★ v162：裸片名指向**第一部**？ → 唔可以當主別名 ★★★
+          if (!_bareNameIsUnsafeForEntry(b, allTitles)) _directBare.push(b);
+          else console.log(`[TMDB-direct] ★ 裸片名「${b}」指向系列**第一部**` +
+            `（條目地區標題含續集序號）→ 唔當主別名`);
+        }
       } catch {}
     }
     // ★ 只刪副標題、留住序號嘅版本（「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗1」）
@@ -19656,6 +19700,13 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     let sameWork = false;
     try { sameWork = _isStrippedSeriesNameSameWork(s, b); } catch { sameWork = false; }
     if (!sameWork) continue;
+    // ★★★ v162：裸片名指向**第一部**？ → 唔可以當主別名 ★★★
+    //   （用同一條目嘅所有地區標題判定，零新增請求）
+    if (_bareNameIsUnsafeForEntry(b, allTitles)) {
+      console.log(`[TMDB-direct] ★ 裸片名「${b}」指向系列**第一部**` +
+        `（條目地區標題含續集序號）→ 唔當主別名`);
+      continue;
+    }
     if (!_simpBare.includes(b)) _simpBare.push(b);
   }
   const _bareFirst = _directBare.find(t => t && t !== baseName);
