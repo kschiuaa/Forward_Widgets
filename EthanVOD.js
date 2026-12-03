@@ -5276,7 +5276,11 @@ const CONFIG = {
   //   · direct-ID 路徑（/translations）同樣套用上述閘門
   //   · /translations cache hit 時重新登記權威標題入查詢詞作用域
   //   · 查詢詞自帶序號時，「查詢詞 + 冒號副標題」不再被當成另一部作品
-  WIDGET_VERSION: 158,
+  //   · direct-ID 路徑主別名改為「簡體裸片名」優先（站方索引嘅係簡體名）
+  //   · 繁體名嘅簡體變體加入次順位補搜候選
+  //   · v159：filterBySequel 嘅「命中群」納入用年份推導出季別嘅 marker 候選
+  //     → 《仁醫》第二季（站方命名「仁醫完結篇」）終於正確識別
+  WIDGET_VERSION: 160,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5676,7 +5680,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.1.0",
+  version: "2.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19536,14 +19540,65 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //   → 所以裸片名仍然有用，但**唔應該排喺簡體名之前**。
   //
   // ★ 零耗損：所有原本嘅名仍然喺 _aliasCandidates（次順位補搜）入面 → 覆蓋率不減。
-  const _simpFirst = allTitles.find(t => {
+  // ★★★ v158（修正「John Wick 2／3 搜不到」＋「加勒比海盜筆數下跌」）★★★
+  //
+  // 症狀 A（使用者回報 2026-12-03）：Rex 系列頁揀《John Wick 2》(tmdb=324552)
+  //   → /translations(movie/324552) = 捍衛任務2：殺神回歸 | 疾速追杀2 | 殺神 John Wick 2
+  //   → 舊邏輯 _bareFirst = 「捍衛任務2」（由 HK 繁體名「捍衛任務2：殺神回歸」剝副標題）
+  //   → _aliasSearchQuery = **「捍衛任務2」** → 站方**冇索引**呢個名 → **0 筆** ❌
+  //   （實測站方索引嘅係**簡體**「疾速追杀2」→ 6 站都有 → 7 筆 ✅）
+  //
+  // 症狀 B（v158 修正 A 後出現嘅倒退）：《加勒比海盜》(tmdb=22, 第一部)
+  //   → /translations(movie/22) = 加勒比海盗1：黑珍珠号的诅咒 | 神鬼奇航：鬼盜船魔咒 | 魔盜王決戰鬼盜船
+  //   → 一律「簡體名優先」→ 揀咗「加勒比海盗1：黑珍珠号的诅咒」
+  //   → 站方索引嘅其實係**裸片名**「加勒比海盗」→ 7 筆變 3 筆 ❌
+  //
+  // ★ 站方索引嘅實際情況（實測 2026-12-03，逐站 raw search）：
+  //   「加勒比海盗」          → 電影天堂=5 非凡=5 優質=5 樂子=20 暴風=20 ✅（裸片名）
+  //   「加勒比海盗1」         → 電影天堂=0 非凡=0 優質=0 ❌（第一部站方**唔用**「1」）
+  //   「加勒比海盗1：黑珍珠号的诅咒」→ 電影天堂=0 非凡=0 優質=0 ❌
+  //   「疾速追杀2」           → 電影天堂=1 非凡=1 優質=1 樂子=20 暴風=20 ✅（第二部**保留**「2」）
+  //   「疾速追杀3」           → 電影天堂=1 非凡=1 優質=1 樂子=20 暴風=20 ✅
+  //
+  // ★ 規律：**站方用「裸片名」，但續集要保留續集序號**。
+  //   第一部 → 「加勒比海盗」（「1」被省略）
+  //   第二部 → 「疾速追杀2」（「2」保留）
+  //   → 即：剝副標題 + 保留序號，**但第一部要連序號一齊剝**。
+  //
+  // ★ 修法（按「裸片名」分類，唔再靠名字嘅語言）：
+  //   ① 簡體 + **冇副標題**嘅名 → 最高優先（「疾速追杀2」「钢铁侠3」「加勒比海盗」）
+  //   ② 由簡體名剝出嘅裸片名（「加勒比海盗」）→ 次優先
+  //   ③ 其他地區標題 → 最後
+  //
+  // ★ 零耗損：所有原本嘅名仍然喺 _aliasCandidates（次順位補搜）入面 → 覆蓋率不減。
+  const _simpNoSub = allTitles.find(t => {
     const x = String(t || '').trim();
     if (!x) return false;
-    // 只要係**簡體中文名**就算（繁體名嘅簡體變體由 convertChinese 處理）
-    return convertChinese(x, false) === x;
+    if (/[:：]/.test(x)) return false;                 // 有副標題 → 唔算
+    return convertChinese(x, false) === x;            // 簡體中文名
   });
+  // ① 簡體裸片名（冇副標題）
+  // ② 由**簡體**名剝出嘅裸片名（站方最常索引嘅形式）
+  //   ★ 簡化版嘅名本身都要處理（例：「加勒比海盗1：黑珍珠号的诅咒」已經係簡體）
+  const _simpBare = [];
+  for (const t of allTitles) {
+    const x = String(t || '').trim();
+    if (!x) continue;
+    const s = convertChinese(x, false);   // 統一轉簡體 → 兩種情況一齊處理
+    if (!s) continue;
+    if (!/[:：]/.test(s)) continue;        // 冇副標題 → 淨係名（上面處理咗）
+    let b = '';
+    try { b = _stripSeriesNumberFromTitle(s); } catch { b = ''; }
+    if (!b || b === s) continue;
+    // ★ 續集序號 ≥ 2 → 裸片名指向**第一部** → 唔可以用
+    let sameWork = false;
+    try { sameWork = _isStrippedSeriesNameSameWork(s, b); } catch { sameWork = false; }
+    if (!sameWork) continue;
+    if (!_simpBare.includes(b)) _simpBare.push(b);
+  }
   const _bareFirst = _directBare.find(t => t && t !== baseName);
-  targetInfo._aliasSearchQuery = _simpFirst
+  targetInfo._aliasSearchQuery = _simpNoSub
+    || _simpBare[0]
     || _bareFirst
     || allTitles.find(t => t !== baseName)
     || allTitles[0];
@@ -22259,7 +22314,44 @@ function filterBySequel(results, targetInfo) {
     return sequelCache.get(res);
   };
   const sequelMatched = results.filter(res => sequelOf(res) === targetSeason);
-  const yearsOfMatched = sequelMatched.map(yearOf).filter(Boolean);
+  // ★★★ v159（實驗 A）：命中群要包含「用年份推導出序號」嘅 marker 候選 ★★★
+  //
+  // 症狀（使用者截圖 2026-12-03）：搜《仁醫》第二季 → 13 筆，
+  //   第一部（仁醫/2009）、仁醫2009/2009、仁醫2012/2012 全部混埋。
+  //
+  // 根因：「仁医完结篇」係 S2（2011）嘅真實站方命名，但**冇數字序號**
+  //   → extractSequelNumber 回 null → 命中群係空 → pooledYearMin = null
+  //   → 規則 3（「年份早於命中群」→ 殺上一季）**整條唔執行**
+  //   → 上一季（2009）與另一部作品（2012）全部漏網。
+  //
+  // 修法：命中群嘅定義擴充為「序號 == targetSeason」**或**
+  //   「marker 型候選且推導出的季別 == targetSeason」。
+  //   → 仁医完结篇 推導出 S2 → 命中群 = [2011] → pooledYearMin = 2011
+  //   → 規則 3 殺 仁醫(2009) ✅
+  //
+  // ★ 用年份推導（inferMarkerSeasonByYear）而非硬編碼「完結篇=S2」：
+  //   「進擊的巨人 最終季 完結篇」= S4、「零之使魔FINAL」= S4 → 都唔會誤判。
+  //
+  // ★ 零耗損：只係擴闊「命中群」→ pooledYearMin 由 null 變成真實年份
+  //   → 規則 3/3.7 由「唔執行」變成「執行」→ 只會**多殺**年份唔對嘅候選。
+  //   ★ 安全網：若推導出嘅候選全部冇年份 → pooledYearMin 仍然 null → 行為不變。
+  const _markerMatched = [];
+  if (Number.isFinite(targetSeason) && targetSeason > 1) {
+    for (const res of results) {
+      if (sequelOf(res) === targetSeason) continue;      // 已在 sequelMatched
+      const nm = nameOf(res);
+      if (!nm || !_FINAL_SEASON_MARKER_RE.test(nm)) continue;
+      let inferred = null;
+      // ★ 推導上下文：優先用 targetInfo 帶入嘅跨站合併池；
+      //   冇就用 results 自己（results 本身就係各站條目，含 vod_name/vod_year）。
+      const _inferPool = (Array.isArray(targetInfo?._markerCtxItems) && targetInfo._markerCtxItems.length)
+        ? targetInfo._markerCtxItems
+        : results.map(r2 => ({ vod_name: r2._rawName || r2.title || '', vod_year: r2._year || r2.year || '' }));
+      try { inferred = inferMarkerSeasonByYear(_inferPool, nm); } catch { inferred = null; }
+      if (inferred != null && Number(inferred) === Number(targetSeason)) _markerMatched.push(res);
+    }
+  }
+  const yearsOfMatched = sequelMatched.concat(_markerMatched).map(yearOf).filter(Boolean);
   const pooledYearMin = yearsOfMatched.length ? Math.min(...yearsOfMatched) : null;
 
   // ★★ v103：續集電影 vs「被站方誤標成第N季」的條目 ★★
