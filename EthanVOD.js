@@ -1351,7 +1351,45 @@ function _aliasIntroducesDifferentWork(baseName, alias, type) {
   }
 
   // 別名含冒號副標題 → 一律視為另一部作品（TMDB 的衍生作慣例）
-  if (/[:：]/.test(String(alias || ''))) return true;
+  //
+  // ★★ v158（修正誤殺）：查詢詞**自己也有冒號副標題**時不能擋。
+  //   症狀（使用者回報 2026-12-03）：查「加勒比海盜3：世界盡頭」
+  //     → 正確別名「加勒比海盗3：世界的尽头」（同一部片，只是繁→簡 + 標點差異）
+  //     → 卻被這條規則擋掉 → 退而求其次選「加勒比海盗」（**第一部**）
+  //     → 站方搜「加勒比海盗」→ 命中 2003 年那部 → 使用者拿到第一部 ❌
+  //   同理：查「水行俠 失落王國」→ 別名「海王2：失落的王国」被擋 → 選「海王」（第一部）❌
+  //
+  // ★ 判準：把「主片名」與「副標題」分開比。
+  //   · 兩邊都有副標題 → 比對**主片名**（去副標題後）是否同一部：
+  //     - 主片名同一部（序號也相同）→ 是同一部片 → **不擋** ✅
+  //       （「加勒比海盜3：世界盡頭」vs「加勒比海盗3：世界的尽头」）
+  //     - 主片名是**前一部**（序號被拿掉）→ 另一部作品 → 擋 ✅
+  //       （「寒戰II」vs「寒战」）
+  //   · 只有別名有副標題、查詢詞沒有 → 維持原行為（擋）
+  //     （「無間道」vs「盗梦空间：科博任务」→ 另一部片）
+  const _aliasRaw = String(alias || '');
+  if (/[:：]/.test(_aliasRaw)) {
+    const _qHead = String(baseName || '').split(/[:：]/)[0].trim();
+    const _qHasSub = _qHead && _qHead !== String(baseName || '').trim();
+    if (_qHasSub) {
+      // 查詢詞也有副標題 → 比對主片名 + 序號
+      const _aHead = _aliasRaw.split(/[:：]/)[0].trim();
+      const _qSeq = (() => { try { return extractSequelNumber(_qHead); } catch { return null; } })();
+      const _aSeq = (() => { try { return extractSequelNumber(_aHead); } catch { return null; } })();
+      const _qNormHead = normalizeForMatching(_qHead);
+      const _aNormHead = normalizeForMatching(_aHead);
+      // 主片名同一個作品（序號相同或都無序號）→ 不擋
+      if (_qNormHead && _aNormHead &&
+          (_qNormHead === _aNormHead ||
+           (_qSeq != null && _qSeq === _aSeq) ||
+           (_qSeq == null && _aSeq == null))) {
+        return false;
+      }
+      // 主片名不同 → 另一部作品 → 擋
+      return true;
+    }
+    return true;
+  }
 
   return false;
 }
@@ -1402,7 +1440,33 @@ function _tmdbHitMatchScore(query, hit) {
     if (n.startsWith(q) || q.startsWith(n)) {
       // 多出來的部分若是「續集標記」→ 嚴重扣分（那是另一部作品）
       const extra = n.startsWith(q) ? n.slice(q.length) : n.slice(0, n.length - q.length);
-      if (_looksLikeSequelMarker(extra)) { best = Math.max(best, 0.15); continue; }
+      // ★★★ v158（修正「系列第二集拿到第一部」）★★★
+      //
+      // 症狀（實測 2026-12-03，查「海王2」）：
+      //   TMDb 正確條目 = movie/572802「海王2：失落的王国」
+      //     → n = 「海王2:失落的王国」，q = 「海王2」→ extra = 「:失落的王国」
+      //     → _looksLikeSequelMarker(extra) 因為**以冒號開頭** → true
+      //     → 得分被壓到 **0.15** ❌
+      //   而另一部**完全無關**的片「海扁王2」(movie/59859) → 相似度 0.75*0.9 = **0.675**
+      //   → **錯片勝出** → 站方搜「海扁王2」→ 用者拿到《海扁王2》而不是《海王2》❌
+      //
+      // ★ 判準：查詢詞**自己已經帶續集序號**時，
+      //   「查詢詞 + 冒號副標題」是**同一部續集**的完整片名，不是另一部作品。
+      //   「海王2」→「海王2：失落的王国」✅
+      //   「加勒比海盜2」→「加勒比海盗2：聚魂棺」✅
+      //   「復仇者聯盟3」→「复仇者联盟3：无限战争」✅
+      //
+      // ★ 不影響原本的保護（查詢詞**冇**序號時照舊判為續集標記）：
+      //   「海王」→「海王2：失落的王国」→ extra = 「2:失落的王国」→ 仍然扣分 ✅
+      //   （這正是「第一部 vs 第二部」要分開的情況）
+      let _extraIsSeq = _looksLikeSequelMarker(extra);
+      if (_extraIsSeq && /^[:：]/.test(extra)) {
+        // 只有「查詢詞自帶序號」時，冒號副標題才只是同一部片的名副其實
+        let _qSeq = null;
+        try { _qSeq = extractSequelNumber(String(query || '').trim()); } catch { _qSeq = null; }
+        if (_qSeq != null) _extraIsSeq = false;
+      }
+      if (_extraIsSeq) { best = Math.max(best, 0.15); continue; }
       // ★★ v123：多出來的是「描述性字尾」→ 也是另一部作品 ★★
       //   「铁达尼号遇难记」「失落泰坦：泰坦尼克观光潜水器遇难揭秘」
       //   「泰坦尼尔号电影20周年特别节目」—— 都是**別的片**，
@@ -1410,7 +1474,17 @@ function _tmdbHitMatchScore(query, hit) {
       //   舊邏輯一律給 0.75 → 讓這些片贏過真正的跨區改名條目。
       //   ★ 只有「單純加字尾且沒有實質描述詞」才維持 0.75
       //     （例：「无间道」→「无间道 I」這種已被 sequel marker 擋掉）
-      if (_looksLikeDescriptiveSuffix(extra)) { best = Math.max(best, 0.15); continue; }
+      // ★★★ v158：同樣豁免「查詢詞自帶序號 + 冒號副標題」★★★
+      //   「海王2」→「海王2：失落的王国」→ extra = 「:失落的王国」
+      //   → _looksLikeDescriptiveSuffix 因為**以冒號開頭** → true → 0.15 ❌
+      //   → 但呢個係**同一部續集**嘅完整片名 → 應該當正常別名 ✅
+      let _extraIsDesc = _looksLikeDescriptiveSuffix(extra);
+      if (_extraIsDesc && /^[:：]/.test(extra)) {
+        let _qSeq2 = null;
+        try { _qSeq2 = extractSequelNumber(String(query || '').trim()); } catch { _qSeq2 = null; }
+        if (_qSeq2 != null) _extraIsDesc = false;
+      }
+      if (_extraIsDesc) { best = Math.max(best, 0.15); continue; }
       best = Math.max(best, 0.75);
       continue;
     }
@@ -1785,6 +1859,67 @@ function _stripSeriesNumberFromTitle(title) {
 }
 
 /**
+ * ★★ v158：判斷「剝掉副標題/序號後的裸片名」是否**仍指向同一部作品** ★★
+ *
+ * 背景（使用者回報 2026-12-03）：
+ *   查「水行俠 失落王國」（= 海王2：失落的王國，2023）
+ *     → TMDB 命中條目 CN 名 = 「海王2：失落的王国」
+ *     → _stripSeriesNumberFromTitle 剝掉「：失落的王国」+ 序號「2」→ 「海王」
+ *     → 「海王」被當成「本條目專屬別名」→ 並行補搜站方「海王」
+ *     → 站方回傳**第一部**「海王」(2018) **與** 第二部「海王2：失落的王国」(2023)
+ *     → 第一部（片名短、比對分高）勝出 → **使用者看到第一部，不是第二部** ❌
+ *
+ * 關鍵事實（已對 TMDb 逐一驗證）：
+ *   TMDB **每一部續集都是獨立條目**，且各自的條目名都帶著自己的序號：
+ *     「加勒比海盗1：黑珍珠号的诅咒」(id=22) /「加勒比海盗2：聚魂棺」(id=58)
+ *     「海王2：失落的王国」(id=572802) /「速度与激情10」(id=385687)
+ *   → 所以「剝掉序號得到的裸片名」**指向的是系列的第一部**，
+ *     對第一部以外的任何一部都是**另一部作品**。
+ *
+ * 判準：
+ *   · 原始條目名**含續集序號**（阿拉伯數字 / 羅馬數字 / 第N部）
+ *     而裸片名把該序號剝掉了 → 裸片名是**另一部作品** → 不安全。
+ *   · 原始條目名只有副標題、沒有序號
+ *     （「加勒比海盗1：黑珍珠号的诅咒」→ 剝「：黑珍珠号的诅咒」得「加勒比海盗1」）
+ *     → 順序上「先剝副標題」就已經把序號暴露出來 → 仍需判斷。
+ *
+ * ★ 對「第一部」仍然安全：
+ *   「加勒比海盗1：黑珍珠号的诅咒」→ 站方存的是「加勒比海盗」(第一部)
+ *     → 裸片名正是**站方索引用的名字** → 必須保留 → 這是本函式的例外：
+ *     序號 == 1 → 裸片名仍指向同一部作品 ✅
+ *
+ * 回傳 true = 可安全當「本條目專屬」別名（可並行補搜）。
+ */
+function _isStrippedSeriesNameSameWork(originalName, strippedName) {
+  const orig = String(originalName || '').trim();
+  const bare = String(strippedName || '').trim();
+  if (!orig || !bare) return false;
+  if (orig === bare) return true;          // 沒被改寫 → 當然同一部
+  if (bare.length >= orig.length) return false;
+
+  // ★ 序號偵測：原始片名裡的「續集序號」與「剝完之後」的序號。
+  //   「海王2：失落的王国」→ 原始序號 2 → 剝完「海王」→ 序號 null → 序號被剝掉。
+  //   「加勒比海盗1：黑珍珠号的诅咒」→ 原始序號 1 → 剝完「加勒比海盗」→ null → 也被剝掉。
+  let origSeq = null, bareSeq = null;
+  try { origSeq = extractSequelNumber(orig); } catch { origSeq = null; }
+  try { bareSeq = extractSequelNumber(bare); } catch { bareSeq = null; }
+
+  // 原始條目名**沒有**序號 → 剝掉的只是副標題 → 同一部作品 ✅
+  //   （例：「行尸走肉：死亡之城」→「行尸走肉」）
+  if (origSeq == null) return true;
+
+  // 原始序號是 1（第一部）→ 裸片名仍指向第一部 → 同一部作品 ✅
+  //   （例：「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗」——站方索引用的就是它）
+  if (origSeq === 1) return true;
+
+  // 剝完之後序號不變 → 序號沒被剝掉 → 仍是同一部 ✅
+  if (bareSeq != null && bareSeq === origSeq) return true;
+
+  // 序號 ≥ 2 且被剝掉 → 裸片名指向**第一部** → 另一部作品 ❌
+  return false;
+}
+
+/**
  * ★★ v122：從 TMDB search 結果挑最佳命中 ★★
  * 回傳 null = 沒有任何一筆夠像 → 呼叫端放棄別名橋接。
  *
@@ -1955,6 +2090,24 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
   const ck = `reg:${type}:${tmdbId}`;
   const hitCache = _tmdbRegionTitleCache.get(ck);
   if (hitCache && hitCache.ts && (Date.now() - hitCache.ts) < 86400000) {
+    // ★★★ v158（修正「第二次搜尋拿到第一部」）★★★
+    //
+    // 症狀（使用者截圖 2026-12-03，Rex「水行俠（系列）」→ 選第二部）：
+    //   第一次查「水行俠 失落王國」→ 9 筆《海王2：失落的王國》(2023) ✅
+    //   第二次查「水行俠失落的王國」→ **9 筆《海王》(2018)**（第一部）❌
+    //
+    // 根因：cache hit 提早 return → **跳過咗「登記進查詢詞作用域集合」**
+    //   → 第二次查詢嘅作用域集合係空嘅
+    //   → tryExpand 評分時「海王2：失落的王国」攞唔到「權威簡體」1.00 分
+    //   → 只剩「海王」(0.07) → 選咗第一部 ❌
+    //
+    // ★ 修法：cache hit 都**重新登記**入**當前**作用域集合。
+    //   · 只係 Set.add（重複加入係 no-op）→ 零副作用
+    //   · 作用域仍然綁定查詢詞 → 唔會跨查詢污染
+    //   · 冇新增任何 HTTP 請求（回應內容完全不變）→ 零耗損
+    try {
+      _registerRegionTitlesIntoScope(tmdbId, type, hitCache.titles);
+    } catch (_) {}
     return hitCache.titles;
   }
   // ★★★ v157：**in-flight 去重**（同一條目同時只打一個 /translations）★★★
@@ -2056,44 +2209,9 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
   }
 
   _tmdbRegionTitleCache.set(ck, { titles: [...titles], ts: Date.now() });
-  // ★★ v125.4：只有「**主命中條目自己**」的標題才登記進 primary 集合。
-  //   其他條目（同名其他條目、其他搜尋結果）的標題**不進**這個集合
-  //   → 並行補搜不會用到「另一部作品」的名稱。
-  const _primaryId = _tmdbPrimaryRegionId;
-  if (_primaryId != null && tmdbId === _primaryId) {
-    const _scope2 = _tmdbRegionTitleScope || '';
-    if (_scope2) {
-      let _set2 = _tmdbPrimaryRegionTitleSetByScope.get(_scope2);
-      if (!_set2) { _set2 = new Set(); _tmdbPrimaryRegionTitleSetByScope.set(_scope2, _set2); }
-      for (const t of titles) {
-        const k = normalizeForMatching(t);
-        if (k) _set2.add(k);
-      }
-    }
-  }
-
-  // ★★ v124：把權威地區標題登記進集合 → tryExpand 評分時優先採用。
-  //   （與 _tmdbAliasCache 的生命週期相同：單次 widget 生命週期內有效。）
-  //
-  // ★★ v124 修正：這個集合**必須綁定查詢詞** ★★
-  //
-  // 症狀（實測 2026-11-28）：連續搜「寒戰」再搜「寒戰II」
-  //   → 搜「寒戰」時 translations(movie/416248) 把「寒战」登記進全域集合
-  //   → 搜「寒戰II」時「寒战」**仍在集合裡** → 被當成「權威地區標題」
-  //     → 繞過「續集別名」閘門 → 選了「寒战」（第一部）→ 錯！
-  //
-  // 根因：權威性是**相對於查詢詞**的。
-  //   「寒战」對查「寒戰」是權威的；對查「寒戰II」它是**另一部作品**。
-  // → 集合改成「查詢詞 → 該詞的權威標題集合」，互不干擾。
-  const _scope = _tmdbRegionTitleScope || '';
-  if (_scope) {
-    let _set = _tmdbRegionTitleSetByScope.get(_scope);
-    if (!_set) { _set = new Set(); _tmdbRegionTitleSetByScope.set(_scope, _set); }
-    for (const t of titles) {
-      const k = normalizeForMatching(t);
-      if (k) _set.add(k);
-    }
-  }
+  // ★★★ v158：把「權威地區標題」登記進作用域集合（抽成獨立函式，
+  //   令 cache hit 路徑也可以重新登記 → 見 _registerRegionTitlesIntoScope）
+  _registerRegionTitlesIntoScope(tmdbId, type, titles);
   if (titles.length) {
     console.log(`[TMDB-diag] translations(${type}/${tmdbId}): ${titles.join(' | ')}`);
   }
@@ -2107,6 +2225,83 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
   } finally {
     _tmdbRegionTitleInFlight.delete(ck);
   }
+}
+
+/*__V158_SCOPE_REG_PLACEHOLDER__*/
+
+/**
+ * ★★★ v158：把某條目的「權威地區標題」登記進**查詢詞作用域**集合 ★★★
+ *
+ * ★★ 為什麼要抽成獨立函式（修「第二次搜尋拿到第一部」）★★★
+ *
+ * 症狀（使用者截圖 2026-12-03，Rex「水行俠（系列）」→ 選第二部）：
+ *   第一次查「水行俠 失落王國」→ 9 筆《海王2：失落的王國》(2023) ✅
+ *   第二次查「水行俠失落的王國」→ **9 筆《海王》(2018)**（第一部）❌
+ *
+ * 根因（實測 2026-12-03）：
+ *   _fetchTmdbRegionTitles 有 24h 記憶體 cache（key = `reg:movie:572802`）
+ *   → 第二次查同一條目 → **cache hit → 提早 return**
+ *   → **跳過咗「登記進作用域集合」嗰段** ⚠️
+ *   → 第二次查詢嘅作用域集合係**空**嘅
+ *   → tryExpand 評分時，「海王2：失落的王国」因為**唔喺**權威集合
+ *     → 攞唔到 1.00 權威簡體分 → 只剩「海王」(0.07)
+ *   → 選咗「海王」→ **第一部** ❌
+ *
+ * ★ 修法：把「登記」抽成獨立函式 → **cache hit 路徑都要呼叫**
+ *   → 每次查詢都會把該條目嘅權威標題登記進**當前**作用域
+ *   → 第二次查詢嘅作用域集合一樣有內容 → 評分正常 ✅
+ *
+ * ★ 零耗損：
+ *   - 只係**加**標題入 Set（同一個 scope 內重複加入係 no-op）
+ *   - 作用域仍然綁定查詢詞 → 唔會跨查詢污染（「寒战」vs「寒战II」問題不受影響）
+ *   - 冇新增任何 HTTP 請求
+ *
+ * @param {number|string} tmdbId
+ * @param {'movie'|'tv'} tmdbType
+ * @param {string[]} titles 該條目的地區標題
+ */
+function _registerRegionTitlesIntoScope(tmdbId, tmdbType, titles) {
+  try {
+    if (!Array.isArray(titles) || !titles.length) return;
+    // ★★ v125.4：只有「**主命中條目自己**」的標題才登記進 primary 集合。
+    //   其他條目（同名其他條目、其他搜尋結果）的標題**不進**這個集合
+    //   → 並行補搜不會用到「另一部作品」的名稱。
+    const _primaryId = _tmdbPrimaryRegionId;
+    if (_primaryId != null && tmdbId === _primaryId) {
+      const _scope2 = _tmdbRegionTitleScope || '';
+      if (_scope2) {
+        let _set2 = _tmdbPrimaryRegionTitleSetByScope.get(_scope2);
+        if (!_set2) { _set2 = new Set(); _tmdbPrimaryRegionTitleSetByScope.set(_scope2, _set2); }
+        for (const t of titles) {
+          const k = normalizeForMatching(t);
+          if (k) _set2.add(k);
+        }
+      }
+    }
+
+    // ★★ v124：把權威地區標題登記進集合 → tryExpand 評分時優先採用。
+    //   （與 _tmdbAliasCache 的生命週期相同：單次 widget 生命週期內有效。）
+    //
+    // ★★ v124 修正：這個集合**必須綁定查詢詞** ★★
+    //
+    // 症狀（實測 2026-11-28）：連續搜「寒戰」再搜「寒戰II」
+    //   → 搜「寒戰」時 translations(movie/416248) 把「寒战」登記進全域集合
+    //   → 搜「寒戰II」時「寒战」**仍在集合裡** → 被當成「權威地區標題」
+    //     → 繞過「續集別名」閘門 → 選了「寒战」（第一部）→ 錯！
+    //
+    // 根因：權威性是**相對於查詢詞**的。
+    //   「寒战」對查「寒战」是權威的；對查「寒战II」它是**另一部作品**。
+    // → 集合改成「查詢詞 → 該詞的權威標題集合」，互不干擾。
+    const _scope = _tmdbRegionTitleScope || '';
+    if (_scope) {
+      let _set = _tmdbRegionTitleSetByScope.get(_scope);
+      if (!_set) { _set = new Set(); _tmdbRegionTitleSetByScope.set(_scope, _set); }
+      for (const t of titles) {
+        const k = normalizeForMatching(t);
+        if (k) _set.add(k);
+      }
+    }
+  } catch (_) { /* 登記失敗唔好影響搜尋 */ }
 }
 
 /**
@@ -2915,8 +3110,20 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     const t = String(s || '').trim();
     if (!t) return;
     const key = normalizeForMatching(t);
-    if (!key || seen.has(key)) return;
-    seen.add(key);
+    if (!key) return;
+    // ★★★ v158：繁簡等價但**字面不同**的同義名 → 兩個都保留 ★★★
+    //
+    // 問題（實測 2026-12-03）：查「加勒比海盜」（繁體）
+    //   → pushAlias(qRaw) 先收了「加勒比海盜」（繁）→ seen = {加勒比海盗}
+    //   → 之後 pushAlias(hitSeriesName) 想收「加勒比海盗」（簡）
+    //     → normalizeForMatching 兩者都是「加勒比海盗」→ seen 命中 → **被丟掉** ❌
+    //   → 站方索引的偏偏是**簡體**「加勒比海盗」→ 少 4 筆（7 → 3）
+    //
+    // ★ 為什麼要保留兩個：
+    //   跨區別名橋接靠的就是「繁體原名 + 簡體別名」**兩個查詢詞都送站方** →
+    //   索引繁體的站用原名、索引簡體的站用別名 → 取聯集 → 站點覆蓋完整。
+    //   ★ 只擋「**字面完全相同**」的重複（那是真重複）。
+    if (aliases.includes(t)) return;
     aliases.push(t);
     if (isOwn) ownAliases.push(t);
   };
@@ -2987,6 +3194,9 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       const key = normalizeForMatching(t);
       if (!key || seen.has(key)) continue;
       seen.add(key);
+      // ★ v158：pushAlias 改成「字面」去重後，`seen` 不再由 pushAlias 填 →
+      //   這裡要另外擋掉「字面完全相同」的既有別名（避免重複查詢詞）。
+      if (aliases.includes(t)) continue;
       aliases.push(t);
       // ★ 跨型別條目是**同一部作品**（只是 movie/tv 資源不同）
       //   → 算「本條目專屬」→ 可安全並行補搜。
@@ -3009,15 +3219,31 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   // ★ 只有「剝掉之後的系列名本身是有效的簡體中文片名」才收。
   //   「加勒比海盗1：黑珍珠号的诅咒」→ 「加勒比海盗」✓
   //   「无间道 I」→ 「无间道」✓（這個對「無間道」查詢很關鍵）
-  const hitSeriesName = _stripSeriesNumberFromTitle(
-    String(hit.name || hit.title || '').trim()
-  );
-  if (hitSeriesName && hitSeriesName !== String(hit.name || hit.title || '').trim()) {
-    pushAlias(hitSeriesName);
-    // ★★ v125.4：「系列本體名」是由**主命中條目自己的顯示名**剝出來的
-    //   → 一定是同一個作品 → 屬於「本條目專屬」→ 可安全並行補搜。
-    //   （這正是「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗」那個案例。）
-    ownAliases.push(hitSeriesName);
+  const _hitRawName = String(hit.name || hit.title || '').trim();
+  const hitSeriesName = _stripSeriesNumberFromTitle(_hitRawName);
+  if (hitSeriesName && hitSeriesName !== _hitRawName) {
+    // ★★ v158（修「系列第二集卻拿到第一部」）：
+    //   「系列本體名」只有**序號沒被剝掉時**才仍指向同一部作品。
+    //   「海王2：失落的王国」→ 剝成「海王」→ 那是指向**第一部**(2018)的片名
+    //   → 若當成「本條目專屬別名」→ 並行補搜「海王」→ 站方回傳第一部
+    //   → 第一部勝出 → 使用者看到第一部而不是第二部 ❌
+    //   → 序號 ≥ 2 且被剝掉 → **不能**當本條目專屬（只能當一般候選，
+    //     最後由 isSmartSeriesMatch 的序號/年份閘門把關）。
+    //
+    // ★ pushAlias 的第二個參數 isOwn：
+    //   true  → 同時收進 aliases（一般候選）與 ownAliases（可並行補搜）
+    //   false → 只收進 aliases → 不會被拿來並行補搜
+    const _strippedIsSameWork = _isStrippedSeriesNameSameWork(_hitRawName, hitSeriesName);
+    if (_strippedIsSameWork) {
+      // ★★ v125.4：「系列本體名」是由**主命中條目自己的顯示名**剝出來的
+      //   → 一定是同一個作品 → 屬於「本條目專屬」→ 可安全並行補搜。
+      //   （這正是「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗」那個案例。）
+      pushAlias(hitSeriesName, true);
+    } else {
+      pushAlias(hitSeriesName, false);
+      console.log(`[TMDB-diag] ★「${_hitRawName}」剝出的裸片名「${hitSeriesName}」指向**系列第一部**` +
+        `→ 不列為「本條目專屬」（避免並行補搜撈回第一部）`);
+    }
   }
 
   // 從合併結果裡，把其他高相似度條目的簡體名也收進來（多一個候選）
@@ -3222,6 +3448,8 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
           const key = normalizeForMatching(String(rt).trim());
           if (!key || seen.has(key)) continue;
           seen.add(key);
+          // ★ v158：擋掉字面完全相同的既有別名（pushAlias 改成字面去重後）
+          if (aliases.includes(rt)) continue;
           aliases.push(rt);
           // ★★★ v149：**放 sibling 集合，不放 ownAliases** ★★★
           //
@@ -3258,6 +3486,8 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       const key = normalizeForMatching(String(rt).trim());
       if (!key || seen.has(key)) continue;
       seen.add(key);
+      // ★ v158：擋掉字面完全相同的既有別名
+      if (aliases.includes(rt)) continue;
       aliases.push(rt);
       _siblingAliases.push(rt);
       _added++;
@@ -5441,7 +5671,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.8.0",
+  version: "2.0.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19234,11 +19464,32 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     //   「钢铁侠3」「鋼鐵人3」「鐵甲奇俠 3」→ 保留原樣
     const _hasSubtitle = /[:：]/.test(orig);
     if (!_hasSubtitle) continue;
+    // ★★★ v158（修正「系列第二集卻拿到第一部」）★★★
+    //
+    // 症狀（使用者截圖 2026-12-03）：Rex「水行俠（系列）」→ 選第二部
+    //   → Rex 傳 tmdbId=572802（=《海王2：失落的王國》2023）
+    //   → /translations(movie/572802) = 海王2：失落的王国 | 水行俠 失落王國 | 水行俠與失落王國
+    //   → 「海王2：失落的王国」有副標題 → _stripSeriesNumberFromTitle → **「海王」**
+    //     （= 系列**第一部** 2018 嘅片名！）
+    //   → _directBare = ['海王'] → _bareFirst = '海王'
+    //   → _aliasSearchQuery = **「海王」** → 站方回第一部嘅資源 ❌
+    //
+    // ★ 判準與 title-based 路徑一致（_isStrippedSeriesNameSameWork）：
+    //   剝掉序號 ≥ 2 之後嘅裸片名 → 指向**第一部** → 另一部作品 → **唔可以**當主別名。
+    //   （第一部嘅話「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗」仍然保留 ✅）
+    let _bareIsSameWork = true;
     try {
-      const b = _stripSeriesNumberFromTitle(orig);
-      if (b && b !== orig && !_directBare.includes(b)) _directBare.push(b);
-    } catch {}
+      _bareIsSameWork = _isStrippedSeriesNameSameWork(orig, _stripSeriesNumberFromTitle(orig));
+    } catch { _bareIsSameWork = false; }
+    if (_bareIsSameWork) {
+      try {
+        const b = _stripSeriesNumberFromTitle(orig);
+        if (b && b !== orig && !_directBare.includes(b)) _directBare.push(b);
+      } catch {}
+    }
     // ★ 只刪副標題、留住序號嘅版本（「加勒比海盗1：黑珍珠号的诅咒」→「加勒比海盗1」）
+    //   ★ 呢個版本**保留序號** → 唔會指向第一部 → 對續集係**安全**嘅 ✅
+    //   （「海王2：失落的王国」→「海王2」→ 仍然係第二部 ✅）
     try {
       const b2 = orig.replace(/\s*[:：].*$/, '').trim();
       if (b2 && b2 !== orig && !_directBare.includes(b2)) _directBare.push(b2);
@@ -21514,10 +21765,37 @@ async function tryExpandWithTMDBAliases(targetInfo, type) {
     // ★ 「主命中條目」= _pickBestTmdbHit 選出來的那一筆
     //   → 它的顯示名最貼近查詢詞（那個分數就是按它算出來的）。
     const _isPrimaryHitTitle = _primaryHitTitles.has(normalizeForMatching(aTrim));
+
+    // ★★ v158：別名與查詢詞是**同一部作品**（主片名 + 序號都對得上）★★
+    //   → 這個別名**只是多了副標題**（「加勒比海盗1：黑珍珠号的诅咒」
+    //     vs「加勒比海盗」）→ 兩者指向同一部片。
+    //   → 但**站方索引的通常是「裸片名」** → 帶副標題的版本命中率較低
+    //     （實測「加勒比海盜」：站方查「加勒比海盗1：黑珍珠号的诅咒」
+    //       → 3 筆；查「加勒比海盗」→ 7 筆）。
+    //   → 所以：**不讓**「帶副標題的版本」靠 primary 加成勝出，
+    //     讓「裸片名」照常靠「同分取較短」勝出。
+    //
+    // ★ 判準：查詢詞與別名的**主片名**（去冒號副標題）正規化後相同，
+    //   且**序號相同或都沒有序號** → 同一部作品。
+    const _sameWorkHead = (() => {
+      try {
+        const _qRaw = String(baseName || '').trim();
+        const _aRaw = aTrim;
+        if (!/[：:]/.test(_qRaw) || !/[：:]/.test(_aRaw)) return false;
+        const _qh = normalizeForMatching(_qRaw.split(/[:：]/)[0].trim());
+        const _ah = normalizeForMatching(_aRaw.split(/[:：]/)[0].trim());
+        if (!_qh || !_ah || _qh !== _ah) return false;
+        const _qs = extractSequelNumber(_qRaw.split(/[:：]/)[0].trim());
+        const _as = extractSequelNumber(_aRaw.split(/[:：]/)[0].trim());
+        return _qs === _as || (_qs == null && _as == null);
+      } catch { return false; }
+    })();
+
     scored.push({
       alias: aTrim, sim, len: aTrim.length,
       variant: isScriptVariant, auth: isAuthoritative,
-      authSimp: _authSimp, primary: _isPrimaryHitTitle,
+      authSimp: _authSimp, primary: _isPrimaryHitTitle && !_sameWorkHead,
+      sameWorkHead: _sameWorkHead,
     });
   }
 
