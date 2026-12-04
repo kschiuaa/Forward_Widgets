@@ -5807,7 +5807,8 @@ const CONFIG = {
   //     → 《24小時》第一/二/四/九季嘅金牌影視來源唔再漏失
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
-  WIDGET_VERSION: 166,
+  // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
+  WIDGET_VERSION: 167,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -6207,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.1.0",
+  version: "1.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -9056,32 +9057,84 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
   {
     const _tYr = Number(targetInfo._tmdbReleaseYear);
     if (Number.isFinite(_tYr) && _tYr > 1900 && candidateSequel == null) {
-      // ★ 候選嘅**站方年份**（vod_year）→ ctx.items 入面搵返同一條目
-      //   （candidateInfo.year 係「片名文字入面」嘅年份，唔係站方年份）
-      let _cYr = null;
+      // ★★★ v167：**分清「片名內嵌年份」同「站方 metadata 年份」** ★★★
+      //
+      // 背景（使用者明確指示 2026-12-05）：
+      //   「千萬不要相信站點標注的年份」
+      //   實測：金牌影視《大話西遊之月光寶盒》標年份 = **2014**（4K 重製年）
+      //        → 真實係 1995 → 用站方年份殺 → **正版被殺** ❌
+      //
+      // ★ 因此：
+      //   ① **片名內嵌年份**（candidateInfo.year）= 站方**刻意**寫落片名嘅年份
+      //      → 站方刻意區分版本 → **可信度高** → 可以用嚟殺
+      //   ② **站方 metadata 年份**（vod_year）= 不可信 → 只在「有旁證」時先用
+      //
+      // ★ 判準：
+      //   A. 片名有內嵌年份 Y_f
+      //      → |Y_f − TMDb| ≥ 2 → 殺（另一部作品）
+      //   B. 片名冇內嵌年份（裸片名）→ 唔可以直接殺（站方年份唔可信）
+      //      → 唯一例外：**同一站內**存在「同片名 + 內嵌年份 == TMDb 年份」嘅條目
+      //        → 證明該站確實用年份區分本作品嘅多個版本
+      //        → 咁裸片名條目嘅站方年份就代表**另一個年代** → 殺 ✅
+      //        （沒有旁證 → 放行 → 零誤殺 ✅）
+      //
+      // ★ 實測驗證：
+      //   《倚天屠龍記》tmdb=87164 (2019) / 暴風資源：
+      //     裸「倚天屠龙记」(vod_year=1978) + 「倚天屠龙记2019」(內嵌=2019)
+      //     → 有旁證 → 殺裸名 ✅（1978 係另一部片）
+      //   《大話西遊》tmdb=13345 (1995) / 金牌影視：
+      //     裸「大話西遊之月光寶盒」(vod_year=2014) + 站內冇「…1995」
+      //     → 冇旁證 → **放行** ✅（正版唔會被殺）
       const _items = Array.isArray(ctx?.items) ? ctx.items : null;
-      if (_items) {
-        for (const _it of _items) {
-          if (!_it || !_it.vod_name) continue;
-          if (String(_it.vod_name) !== String(candidateInfo.rawName || '')) continue;
-          const _y = Number(_it.vod_year) || null;
-          if (_y && Number.isFinite(_y)) { _cYr = _y; break; }
+      const _nameYr = Number(candidateInfo.year ?? candidateInfo._year);
+      const _hasNameYear = Number.isFinite(_nameYr) && _nameYr > 1900;
+      let _kill = false;
+      let _killYear = null;
+      if (_hasNameYear) {
+        // A. 片名內嵌年份 → 直接比對
+        if (Math.abs(_nameYr - _tYr) >= 2) { _kill = true; _killYear = _nameYr; }
+      } else {
+        // B. 裸片名 → 需要「同站有內嵌年份 == TMDb 年份」嘅旁證
+        let _stationYear = null;
+        if (_items) {
+          for (const _it of _items) {
+            if (!_it || !_it.vod_name) continue;
+            if (String(_it.vod_name) !== String(candidateInfo.rawName || '')) continue;
+            const _y = Number(_it.vod_year) || null;
+            if (_y && Number.isFinite(_y)) { _stationYear = _y; break; }
+          }
+        }
+        if (_stationYear != null && Math.abs(_stationYear - _tYr) >= 2 && _items) {
+          // ★ 搵同站嘅「同片名 + 內嵌年份 == TMDb 年份」條目 → 旁證
+          const _cCore = normalizeTitleForMatch(candidateInfo.baseName);
+          let _corroborated = false;
+          for (const _it of _items) {
+            if (!_it || !_it.vod_name) continue;
+            if (String(_it.vod_name) === String(candidateInfo.rawName || '')) continue;
+            const _itInfo = extractEnhancedInfo(_it.vod_name, _it);
+            if (!_itInfo) continue;
+            const _itYr = Number(_itInfo.year ?? _itInfo._year);
+            if (!Number.isFinite(_itYr) || _itYr < 1900) continue;
+            if (Math.abs(_itYr - _tYr) > 1) continue;
+            const _itCore = normalizeTitleForMatch(_itInfo.baseName);
+            if (_itCore !== _cCore) continue;
+            _corroborated = true;
+            break;
+          }
+          if (_corroborated) { _kill = true; _killYear = _stationYear; }
         }
       }
-      if (_cYr == null) _cYr = Number(candidateInfo.year ?? candidateInfo._year) || null;
-      if (_cYr != null && Number.isFinite(_cYr) && _cYr > 1900) {
-        if (Math.abs(_cYr - _tYr) >= 2) {
-          console.log(`[TMDB-diag] ✗ 年份不符：候選「${candidateInfo.rawName}」(${_cYr}) ` +
-            `vs TMDb 條目 (${_tYr}) → 同系列嘅另一部 → 排除`);
-          return {
-            match: false, type: 'sequel_conflict', score: 0,
-            similarity, sequelTarget: targetSequelNorm, sequelCandidate: candidateSequel,
-            seasonMatch: false, confidence: 0
-          };
-        }
-        // 年份一致（±1 年容差）→ 係同一部 → 放行（唔算 sequel 衝突）
-        _reverseShapeMismatchExempt = true;
+      if (_kill) {
+        console.log(`[TMDB-diag] ✗ 年份不符：候選「${candidateInfo.rawName}」(${_killYear}) ` +
+          `vs TMDb 條目 (${_tYr}) → 同系列嘅另一部 → 排除`);
+        return {
+          match: false, type: 'sequel_conflict', score: 0,
+          similarity, sequelTarget: targetSequelNorm, sequelCandidate: candidateSequel,
+          seasonMatch: false, confidence: 0
+        };
       }
+      // 年份一致 / 無年份矛盾 → 放行（唔算 sequel 衝突）
+      _reverseShapeMismatchExempt = true;
     }
   }
 
@@ -9139,7 +9192,40 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
     //   → 站方用它索引**正是我們要找的那一部** → 必須放行。
     //
     // ★ 只豁免「own 別名命中」這一種情況，其餘行為完全不變 → 零倒退風險。
-    if (!_candidateIsOwnAlias) {
+    // ★★★ v167：**候選片名尾部係「年份」→ 唔係「另一部片」** ★★★
+    //
+    // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版，50 集）：
+    //   站方索引嘅名係「倚天屠龙记**2019**」（片名 + 年份）
+    //   → target「倚天屠龙记」+ candidate「倚天屠龙记2019」
+    //   → 前綴規則：candidate 以 target 開頭，尾巴「2019」**無標點**
+    //   → 判成「另一部片」（title_prefix_conflict）→ **正版被殺** ❌
+    //
+    // ★ 為什麼「年份尾巴」唔係另一部片？
+    //   站方對「同一部作品嘅多個年代版本」用「片名 + 年份」命名：
+    //     「倚天屠龙记2019」「倚天屠龙记2009」「倚天屠龙记国语1986」
+    //   → 尾巴嘅「2019」**就係年份**，唔係作品名嘅一部分 → 同一部片 ✅
+    //
+    // ★ 安全判準（兩者都要成立先豁免）：
+    //   ① 尾巴**完全係年份**（4 位，19xx/20xx）
+    //   ② 該年份 == TMDb 條目年份（`_tmdbReleaseYear`）→ **權威確認**
+    //      （冇 TMDb 年份 → 唔豁免 → 維持原行為）
+    //
+    // ★ 零回退風險：
+    //   · 冇 `_tmdbReleaseYear` → 完全唔執行
+    //   · 尾巴唔係純年份 → 完全唔執行
+    //   · 年份唔等於 TMDb 年份 → 完全唔執行
+    //   → 「無間道長」（尾巴「長」）→ 仍然擋 ✅
+    //   → 「倚天屠龙记2002」vs TMDb 2019 → 年份唔等 → 仍然擋 ✅
+    const _tailIsTmdbYear = (() => {
+      try {
+        const _ty = Number(targetInfo._tmdbReleaseYear);
+        if (!Number.isFinite(_ty) || _ty < 1900) return false;
+        const _cy = Number(candidateInfo.year ?? candidateInfo._year ?? candidateInfo._stationYear);
+        if (!Number.isFinite(_cy) || _cy < 1900) return false;
+        return Math.abs(_cy - _ty) <= 1;
+      } catch { return false; }
+    })();
+    if (!_candidateIsOwnAlias && !_tailIsTmdbYear) {
     const _tPrefix = normalizeTitleForMatch(stripSubtitle(targetInfo.baseName))
       .replace(_FINAL_SEASON_MARKER_RE_G, '')
       .replace(/的|之/g, '');
@@ -9152,7 +9238,8 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
       // ★ 多出的尾巴若含標點 → 是副標題（同一部片）→ 不擋
       const _tail = _cPrefix.slice(_tPrefix.length);
       const _hasPunct = /[：:，,、。．·｜|／\/—－\-—　\s]/.test(_tail);
-      if (!_hasPunct) {
+      const _tailIsYearOnly = /^(?:19|20)\d{2}$/.test(_tail);
+      if (!_hasPunct && !(_tailIsYearOnly && _tailIsTmdbYear)) {
         return {
           match: false, type: 'title_prefix_conflict', score: 0,
           similarity, seasonMatch: false,
@@ -20590,15 +20677,30 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //   → 應該喺「**選主別名**」嗰步就唔用裸片名（改用站方真係索引嘅全名）
   //   → 咁根本唔需要年份防線，正版亦唔會被誤殺 ✅
   //
-  // ★ 舊條件保留（查詢詞帶數字序號時取年份）→ 阿凡達系列等仍然受保護。
+  // ★★★ v167：**direct-ID 路徑一律攞 TMDb 年份** ★★★
+  //
+  // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版，50 集）：
+  //   站方「暴風資源」索引咗「倚天屠龙记2019」(vod_year=2019) ✅ 正確作品
+  //   → 但同時有「倚天屠龙记」(vod_year=**1978**)（實際係 1986 版，**站方年份錯**）
+  //   → v106 `year_conflict` 閘門見到「同名裸名版本」差 41 年 → **殺掉 2019 版** ❌
+  //   → 結果：2019 版（tmdbId 指定嘅作品）完全搵唔到，只剩 2009/1963 等其他版本
+  //
+  // ★ 根本原因：`_tmdbReleaseYear` 之前**只在「查詢詞帶序號 ≥ 2」時**先攞
+  //   → 「倚天屠龍記」冇序號 → 冇 TMDb 年份 → 閘門唔知用戶要嘅係邊個年代
+  //   → 只能靠「同名裸名條目嘅站方年份」猜 → 站方年份**本身就唔可信** ❌
+  //
+  // ★ 修法：direct-ID 路徑**一律**攞 TMDb 自己嘅年份（= 用戶指定作品嘅權威年份）
+  //   → 閘門就可以用「TMDb 年份 vs 站方年份」比對，而唔係「站方年份 vs 站方年份」
+  //   → 「倚天屠龙记2019」(2019) vs TMDb 2019 → **差 0 年** → 放行 ✅
+  //   → 「倚天屠龙记」(1978，實際1986) vs TMDb 2019 → 差 41 → 殺 ✅（啱嘅都係錯版本）
+  //
+  // ★ 成本：`_fetchTmdbReleaseYear` 已經喺 v167 改成讀 `append_to_response` 快取
+  //   → **零額外請求** ✅
   try {
-    const _qSeq0 = extractSequelNumber(String(baseName || ''));
-    if (_qSeq0 != null && _qSeq0 >= 2) {
-      const _yr = await _fetchTmdbReleaseYear(tmdbId, resolvedType || type);
-      if (_yr) {
-        targetInfo._tmdbReleaseYear = _yr;
-        console.log(`[TMDB-direct] 條目發行年份: ${_yr}（用嚟分辨同系列唔同部）`);
-      }
+    const _yr = await _fetchTmdbReleaseYear(tmdbId, resolvedType || type);
+    if (_yr) {
+      targetInfo._tmdbReleaseYear = _yr;
+      console.log(`[TMDB-direct] 條目發行年份: ${_yr}（TMDb 權威年份，用嚟分辨同系列唔同部）`);
     }
   } catch {}
 
@@ -25288,6 +25390,67 @@ async function performBatchSearch(params) {
     //   → 原本的 IIFE 只在建構時算一次 → 改成具名函式，兩處都能呼叫：
     //      ① 這裡（別名已知時 → 立即算，維持舊行為）
     //      ② wave 2 的 await 之後（別名才回來 → 那時才算）
+    // ★★★ v167：**產生「片名 + 年份」查詢詞變體** ★★★
+    //
+    // ★ 用途（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版）：
+    //   站方索引嘅名係「倚天屠龙记**2019**」（片名 + 年份）
+    //   → 只查「倚天屠龙记」→ 電影天堂/優質資源 **0 筆**
+    //   → 但站方**同時**索引咗「倚天屠龙记2002」「倚天屠龙记国语1986」…
+    //     → 裸片名查詢回一堆**其他年代**嘅版本 → 年份閘門再逐個殺 → 淨係得錯版本
+    //
+    // ★ TMDb 年份係權威（tmdbId 已指定咗邊部作品）
+    //   → 直接生成「別名 + 年份」→ 精準命中站方索引嘅名 ✅
+    //
+    // ★ 產生規則：
+    //   ① 必須有 `_tmdbReleaseYear`（冇 → 唔生成，零影響）
+    //   ② 用**本站方語言**嘅片名（簡體/繁體各一份）→ 因為站方索引係簡體
+    //   ③ 唔好同已用過嘅查詢詞重複
+    //   ④ 片名本身已帶年份 → 唔加（避免「請回答19881988」）
+    const _buildYearVariantQueries = () => {
+      const _out = [];
+      try {
+        console.log(`[DBG] _buildYearVariantQueries called, yr=${targetInfo._tmdbReleaseYear}, alias="${targetInfo._aliasSearchQuery}", base="${targetInfo.baseName}"`);
+        const _yr = Number(targetInfo._tmdbReleaseYear);
+        if (!Number.isFinite(_yr) || _yr < 1900 || _yr > 2100) return _out;
+        const _yrStr = String(_yr);
+        const _seenQ = new Set([
+          String(targetInfo.searchQuery || '').trim(),
+          String(targetInfo._aliasSearchQuery || '').trim(),
+          String(targetInfo.baseName || '').trim(),
+          _getOrigSearchQuery(),
+        ].filter(Boolean));
+        // ★ 注意：唔可以喺呢度引用 `_altQ2Log`（宣告喺更後面 → TDZ）
+        //   → 改為喺產生後先做重複檢查（見下方 _seenQ 檢查）
+        // ★ 片名基礎：優先用「本站方會用嘅名」→ 別名 → 原名
+        const _bases = [
+          String(targetInfo._aliasSearchQuery || '').trim(),
+          String(targetInfo.baseName || '').trim(),
+          _getOrigSearchQuery(),
+        ].filter(Boolean);
+        // 簡化：每個基礎名都試「原樣 + 年份」同「簡體 + 年份」
+        for (const _b of _bases) {
+          const _bTrim = String(_b).trim();
+          if (!_bTrim) continue;
+          // 片名本身已帶年份 → 唔加
+          if (/(?:19|20)\d{2}/.test(_bTrim)) continue;
+          const _variants = [_bTrim];
+          const _simp = convertChinese(_bTrim, false);
+          if (_simp && _simp !== _bTrim) _variants.push(_simp);
+          for (const _v of _variants) {
+            const _q = `${_v}${_yrStr}`;
+            if (_seenQ.has(_q)) continue;
+            if (!/[\u4e00-\u9fff]/.test(_v)) continue;
+            _seenQ.add(_q);
+            _out.push(_q);
+          }
+        }
+        if (_out.length) {
+          console.log(`[TMDB-diag] 片名+年份變體: ${_out.join(' | ')}`);
+        }
+      } catch {}
+      return _out;
+    };
+
     const _computeAltAliasQuery = () => {
       // ★ v125.5：別名可能在 wave 2 才確定 → 每次呼叫都**重新讀取**
       //   （原本 _usedAlias 是 const 快照 → wave 2 會拿到舊值 = 空字串）。
@@ -25591,6 +25754,46 @@ async function performBatchSearch(params) {
             }
           });
         }
+        // ★★★ v167：**「片名 + 年份」變體補搜** ★★★
+        //
+        // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版，50 集）：
+        //   站方索引嘅名係「**倚天屠龙记2019**」（片名 + 年份），唔係「倚天屠龙记」
+        //   → 插件查「倚天屠龙记」→ 電影天堂/優質資源 **0 筆**（佢哋只索引年份版）
+        //   → 即使用戶指定咗 tmdbId（明確係 2019 版）都搵唔到 ❌
+        //
+        // ★ 為什麼站方要用「片名+年份」？
+        //   同一部作品有多個年代版本（1978/1986/1994/2001/2003/2009/2019）
+        //   → 站方要用年份去區分 → 片名裡直接帶年份
+        //   → 只查裸片名 → 命中唔到指定年代嘅版本
+        //
+        // ★ 點解 TMDb 年份係可靠嘅來源？
+        //   tmdbId = 87164 → TMDb first_air_date = 2019 → **權威**
+        //   （站方 vod_year 唔可信 —— 「倚天屠龙记」標 1978 但實際係 1986 版）
+        //
+        // ★ 為什麼唔影響其他案例？
+        //   · 只喺 `_tmdbReleaseYear` 已知時先生成（direct-ID 路徑 v167 已一律攞年份）
+        //   · 只喺**年份同片名內嵌年份唔一致**時先生成（避免重複查詢）
+        //   · 純**加法**（多查一個 query）→ 結果只增不減 ✅
+        //   · 多出嘅請求：每站 +1 個 → 只喺「有年份」時發生
+        for (const _yq of _buildYearVariantQueries()) {
+          _wave2Tasks.push(async () => {
+            const __t0 = Date.now();
+            try {
+              const response = await fetchWithSmartRetryDedup(
+                site.value,
+                { params: { ac: "detail", wd: _yq } },
+                0,
+                site.title
+              );
+              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, count: response?.list?.length || 0 });
+              if (!response?.list) return null;
+              return { site, list: response.list, kind: 'year' };
+            } catch (e) {
+              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, error: String(e?.message || e) });
+              return null;
+            }
+          });
+        }
       }
       _phasePerfPush('alias.wait.done', { ms: Date.now() - __aliasWaitT0 });
       return true;
@@ -25632,11 +25835,51 @@ async function performBatchSearch(params) {
     const _macSearches = [];
     const _addedOrig = [];
     const _addedAlt = [];
+    const _addedYear = [];      // ★★★ v167：「片名+年份」變體嘅結果 ★★★
     for (const s of _allSearches) {
       if (!s) continue;
       if (s.kind === 'orig') _addedOrig.push(s);
       else if (s.kind === 'alt') _addedAlt.push(s);
+      else if (s.kind === 'year') _addedYear.push(s);
       else _macSearches.push(s);
+    }
+
+    // ★★★ v167：**「片名+年份」結果要併入對應站嘅主結果清單** ★★★
+    //
+    // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版）：
+    //   站方索引嘅名係「倚天屠龙记**2019**」
+    //   → wave2 查「倚天屠龙记2019」→ 電影天堂/優質資源 各回 1 筆 ✅
+    //   → 但 `kind:'year'` 落入 `_macSearches`（else 分支）
+    //   → 而下游 `macTasks` 用 `_macSearches.find(x => x.site === site)`
+    //     → **只取第一個**匹配 → year 版嘅結果被**丟掉** ❌
+    //
+    // ★ 修法：像 `_addedOrig` / `_addedAlt` 一樣，先抽出，
+    //   再**併入**同站嘅主結果（去重）→ year 版條目進入比對流程 ✅
+    //
+    // ★ 為什麼唔直接放 _macSearches？
+    //   因為 `find()` 只會返第一個 → 同站嘅第二、第三個查詢結果會被忽略。
+    //   （主搜尋 + year 變體 = 同站兩個 query → 必須合併）
+    if (_addedYear.length) {
+      try {
+        console.log(`[TMDB-diag] 並行補搜「片名+年份」變體（${_addedYear.length} 站有回應）`);
+        for (const s of _addedYear) {
+          const _exist = _macSearches.find(x => x && x.site === s.site);
+          if (_exist) {
+            const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
+            for (const it of (s.list || [])) {
+              const _k = it?.vod_id ?? it?.vod_name;
+              if (_k == null || _seen.has(_k)) continue;
+              _seen.add(_k);
+              _exist.list.push(it);
+            }
+          } else {
+            _macSearches.push(s);
+          }
+        }
+        _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
+      } catch (e) {
+        console.warn('[TMDB-diag] 片名+年份結果合併失敗:', e?.message || e);
+      }
     }
 
     // ★★ v124：原始查詢詞**並行**搜尋 ★★
@@ -25955,9 +26198,52 @@ async function performBatchSearch(params) {
         //
         // 規則：targetInfo.seasonNumber >= 2 時，使用者要的就是後續季，那些
         // 「續集年份」就是本體，不該跳。
-        const sequelsToSkip = (targetInfo.seasonNumber >= 2 || !batchYearMarked)
-          ? null
-          : batchYearMarked.sequels;
+        // ★★★ v167：**TMDb 年份已知時，以 TMDb 為準** ★★★
+        //
+        // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版，50 集）：
+        //   站方「暴風資源」索引咗「倚天屠龙记2019」(vod_year=2019) ← **就係用戶要嘅作品**
+        //   → 但同時有「倚天屠龙记」(vod_year=1978)（實際係 1986 版，**站方年份錯**）
+        //   → `findYearMarkedSequels` 見到兩個唔同年份 → 判定 **2019 係「續集」**
+        //   → `sequelsToSkip = [2019]` → **正版被跳過** ❌
+        //   → 結果：2019 版（tmdbId 指定嘅作品）完全搵唔到
+        //
+        // ★ 根本原因：`findYearMarkedSequels` 用「**站方年份**」推斷續集關係
+        //   → 站方年份**唔可信**（使用者明確指示：「千萬不要相信站點標注的年份」）
+        //   → 但 TMDb 年份係**權威**（tmdbId 已指定邊部作品）
+        //
+        // ★ 修法：當 `_tmdbReleaseYear` 已知 → **只跳過「唔等於 TMDb 年份」嘅年份**
+        //   → 「倚天屠龙记2019」(2019) == TMDb 2019 → **跳過佢**（唔跳）✅
+        //   → 「倚天屠龙记2002」(2002) ≠ 2019 → 跳過 ✅（正確，係另一部片）
+        //   → 「倚天屠龙记」(1978) ≠ 2019 → 跳過 ✅（正確）
+        //
+        // ★ 安全性：
+        //   · 冇 `_tmdbReleaseYear` → 維持原邏輯（零影響）
+        //   · TMDb 年份只可能係「用戶指定作品嘅年份」→ 保留佢一定啱
+        //   · 其餘年份照跳 → 唔會引入錯版本
+        let sequelsToSkip;
+        if (targetInfo.seasonNumber >= 2 || !batchYearMarked) {
+          sequelsToSkip = null;
+        } else {
+          const _tmdbYr = Number(targetInfo._tmdbReleaseYear);
+          if (Number.isFinite(_tmdbYr) && _tmdbYr > 1900) {
+            // ★ TMDb 年份已知 → 只保留「等於 TMDb 年份」嘅版本
+            const _keep = [];
+            const _skip = [];
+            for (const y of (batchYearMarked.sequels || [])) {
+              if (Math.abs(Number(y) - _tmdbYr) <= 1) _keep.push(y);
+              else _skip.push(y);
+            }
+            // ★ 關鍵：原本被當「續集」而跳過嘅年份，如果**就係** TMDb 年份
+            //   → 要**保留**（先用 TMDb 年份做一次過濾）
+            sequelsToSkip = _skip;
+            if (_keep.length) {
+              console.log(`[TMDB-diag] 年份歧異：保留 TMDb 年份 ${_tmdbYr} 嘅版本（${_keep.join(', ')}）` +
+                `，跳過其他（${_skip.join(', ') || '無'}）`);
+            }
+          } else {
+            sequelsToSkip = batchYearMarked.sequels;
+          }
+        }
 
         let siteResults = [];
         // SAO 用了兩種互補的啟發式放行「主標題 + 空格 + 副標題」結構的條目：
