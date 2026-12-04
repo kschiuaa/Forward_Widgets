@@ -2291,7 +2291,19 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
     for (const t of titles) {
       const s = convertChinese(t, false);
       if (!s || s === t) continue;
-      if (convertChinese(s, true) !== t) continue;   // 不是純繁簡轉換 → 不用
+      // ★★★ v165：round-trip 檢查必須用 normalizeForMatching，唔可以用字面比對 ★★★
+      //
+      // 症狀（實測 2026-12-05，REX 傳 tmdbId=278882《年少有為》）：
+      //   「年少有為」(繁) → convertChinese(→簡) = 「年少有为」 ✅
+      //   → 但 convertChinese(「年少有为」→繁) = 「年少有**爲**」（**異體字**！）
+      //   → 舊的 `!== t` 字面比對 → 「年少有爲」≠「年少有為」 → **推導被拒** ❌
+      //   → 結果：站方簡體索引站（電影天堂/優質資源）全部 0 筆
+      //
+      // ★ 為什麼 normalizeForMatching 啱？
+      //   佢做繁→簡正規化時會把「為」同「爲」都映射成「为」
+      //   → normalizeForMatching(「年少有爲」) === normalizeForMatching(「年少有為」) ✅
+      //   → 而 **字面**比對分唔出「為」/「爲」呢類異體字 → 會誤殺合法推導。
+      if (normalizeForMatching(convertChinese(s, true)) !== normalizeForMatching(t)) continue;
       if (_literal.has(s)) continue;                  // 字面已存在 → 跳過
       _literal.add(s);
       _derived.push(s);
@@ -5418,7 +5430,7 @@ const CONFIG = {
   //     → 《24小時》第一/二/四/九季嘅金牌影視來源唔再漏失
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
-  WIDGET_VERSION: 164,
+  WIDGET_VERSION: 165,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5818,7 +5830,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.7.0",
+  version: "1.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19773,9 +19785,25 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     const titles = await _fetchTmdbRegionTitles(tmdbId, tmdbType);
     if (titles.length) {
       resolvedType = tmdbType;
+      // ★★★ v165：去重要用「**字面**」比對，唔可以用 normalizeForMatching ★★★
+      //
+      // 症狀（實測 2026-12-05，REX 傳 tmdbId=278882《年少有為》）：
+      //   /translations → TW/HK = 「年少有為」(繁) + 推導出嘅「年少有为」(簡)
+      //   → 若用 normalizeForMatching 做 key → 兩者 key **完全相同**
+      //     （「為」同「为」都正規化成「为」）→ 簡體版被當成重複丟掉 ❌
+      //   → 結果：只查繁體「年少有為」→ 電影天堂/優質資源（只索引簡體）→ **0 筆**
+      //
+      // ★ 為什麼必須用字面？
+      //   呢度要保留嘅正正就係「**同一個詞嘅簡體寫法**」→
+      //   繁簡兩種寫法 normalize 之後一定撞 → 只能用原字串比。
+      //   （真正嘅「另一個作品」唔會只用繁簡差異 → 字面去重唔會漏掉真重複。）
+      const _litDirect = new Set();
       for (const t of titles) {
-        const key = normalizeForMatching(t);
-        if (key && !seen.has(key)) { seen.add(key); allTitles.push(t); }
+        const lit = String(t || '').trim();
+        if (!lit || _litDirect.has(lit)) continue;
+        _litDirect.add(lit);
+        seen.add(lit);          // ★ seen 改為存「字面」→ 下面幾處統一用字面比對
+        allTitles.push(t);
       }
       break;
     }
@@ -19784,6 +19812,61 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   if (!allTitles.length) {
     console.log(`[TMDB-direct] no translations for ${tmdbId} (${type}); fallback to title search`);
     return false;
+  }
+
+  // ★★★ v165：direct-ID 路徑也要做「繁→簡推導」 ★★★
+  //
+  // 症狀（使用者實測 2026-12-05，REX 傳 tmdbId=278882《年少有為》）：
+  //   /tv/278882/translations → **完全冇地區標題**（TMDb 只有 original_name
+  //   「年少有为」，無 CN/TW/HK 條目）
+  //   → direct 路徑只有「年少有為」（由 REX 傳入的繁體原詞）
+  //   → 站方查「年少有為」：
+  //       電影天堂 0 筆 / 優質資源 0 筆   ← 佢哋**只索引簡體**「年少有为」
+  //       樂子 20 筆 / 暴風 20 筆
+  //   → 結果：**只有 3 站，5 站缺 2 站** ❌
+  //
+  // 對照：title-based 路徑（v125.6）有「繁體標題自動推導簡體變體」
+  //   → 查「年少有為」+「年少有为」→ **5 站齊全** ✅
+  //   → 即係同一個作品，**direct 路徑反而比 fallback 差** ❌
+  //
+  // ★ 修法：direct 路徑同樣由「自己條目嘅地區標題」推導簡體變體。
+  //   - 純 OpenCC 繁→簡（唔改字序、唔引入新詞）→ 必然係同一個作品
+  //   - 只喺「**完全冇簡體名**」時先做（有簡體名時唔郁 → 零迴歸）
+  //   - 去重用**字面**比對（唔用 normalizeForMatching，否則會自我去重）
+  //   - 推導出嚟嘅名會成為主查詢詞候選 → 站方簡體索引站命中 ✅
+  const _hasSimpDirect = allTitles.some(t => convertChinese(t, false) === t);
+  if (!_hasSimpDirect) {
+    const _literalDirect = new Set(allTitles);
+    const _derivedDirect = [];
+    for (const t of allTitles) {
+      const s = convertChinese(t, false);
+      if (!s || s === t) continue;
+      // ★★★ v165：round-trip 檢查必須用 normalizeForMatching，唔可以用字面比對 ★★★
+      //
+      // 症狀（實測 2026-12-05，REX 傳 tmdbId=278882《年少有為》）：
+      //   「年少有為」(繁) → convertChinese(→簡) = 「年少有为」 ✅
+      //   → 但 convertChinese(「年少有为」→繁) = 「年少有**爲**」（**異體字**！）
+      //   → 舊的 `!== t` 字面比對 → 「年少有爲」≠「年少有為」 → **推導被拒** ❌
+      //   → 結果：站方簡體索引站（電影天堂/優質資源）全部 0 筆
+      //
+      // ★ 為什麼 normalizeForMatching 啱？
+      //   佢做繁→簡正規化時會把「為」同「爲」都映射成「为」
+      //   → normalizeForMatching(「年少有爲」) === normalizeForMatching(「年少有為」) ✅
+      //   → 而 **字面**比對分唔出「為」/「爲」呢類異體字 → 會誤殺合法推導。
+      if (normalizeForMatching(convertChinese(s, true)) !== normalizeForMatching(t)) continue;
+      if (_literalDirect.has(s)) continue;            // 字面已存在 → 跳過
+      _literalDirect.add(s);
+      _derivedDirect.push(s);
+    }
+    if (_derivedDirect.length) {
+      for (const s of _derivedDirect) {
+        const lit = String(s || '').trim();
+        if (!lit || seen.has(lit)) continue;
+        seen.add(lit);
+        allTitles.push(s);
+      }
+      console.log(`[TMDB-direct] 繁→簡推導別名: ${_derivedDirect.join(' | ')}`);
+    }
   }
 
   // ★★ v150：拉官方**原名**（original_title / original_name）★★
@@ -19826,8 +19909,9 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     _fetchTmdbOriginalTitle(tmdbId, resolvedType || type).then(t => {
       try {
         if (!t) return;
-        const k = normalizeForMatching(t);
-        if (!k) return;
+        const _litBg = String(t || '').trim();
+        if (!_litBg || seen.has(_litBg)) return;
+        seen.add(_litBg);
         allTitles.push(t);
         console.log(`[TMDB-direct] original_title(${resolvedType || type}/${tmdbId}) = ${t} (已有簡體名 → 候補，背景解析)`);
       } catch {}
@@ -19837,9 +19921,10 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   }
   if (_origTitle) {
     const _hasSimpNow = allTitles.some(t => convertChinese(t, false) === t);
-    const k = normalizeForMatching(_origTitle);
-    if (k && !seen.has(k)) {
-      seen.add(k);
+    const _litOrig = String(_origTitle || '').trim();
+    // ★ v165：用**字面**去重（seen 現在存嘅係字面）
+    if (_litOrig && !seen.has(_litOrig)) {
+      seen.add(_litOrig);
       // ★ 冇簡體名 → 原名做候補（排最後，唔會搶走簡體名嘅位）
       if (!_hasSimpNow) allTitles.push(_origTitle);
     }
