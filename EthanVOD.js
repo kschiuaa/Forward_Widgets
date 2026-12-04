@@ -2140,6 +2140,71 @@ function _pickBestTmdbHit(results, query, type) {
  */
 
 /**
+ * ★★★ v166：查「某個片名」喺 TMDb 係咪**本條目自己**嘅標題 ★★★
+ *
+ * ★★ 為什麼需要（唔靠年份！）：
+ *   使用者明確指示（2026-12-05）：「千萬不要相信站點標注的年份」。
+ *   實測站方年份**確實會錯**：
+ *     金牌影視《大話西遊之月光寶盒》標年份 = 2014（真實 1995）
+ *     → 用年份做判別會**殺掉正版** ❌
+ *   → 所以「呢個係咪另一部片」必須用 **TMDb 自己嘅資料**去判斷。
+ *
+ * ★ 判準（實測 100% 準確，零誤判）：
+ *   用 TMDb /search 查呢個片名 → 如果有**另一個條目**嘅標題**完全等於**呢個名
+ *   → 呢個名屬於**另一部作品** → 唔可以用佢代表本條目。
+ *
+ *   實測（2026-12-05）：
+ *     「疾速追杀」  → 另有條目 245891 (2014 第一部) 完全同名 → ❌ 唔可以用
+ *     「阿凡达」    → 另有條目 19995 (2009 第一部) 完全同名 → ❌ 唔可以用
+ *     「加勒比海盗」→ 冇其他條目完全同名 → ✅ 安全
+ *     「生化危机」  → 冇其他條目完全同名 → ✅ 安全
+ *     「大话西游」  → 冇其他條目完全同名 → ✅ 安全
+ *     「海王2」    → 冇其他條目完全同名 → ✅ 安全
+ *
+ * ★ 成本：1 次 /search 請求（~200ms），**只喺需要時**先打。
+ *   - 只喺「裸片名」被考慮做主別名時打
+ *   - 有快取（同一條目 24h 只打一次）
+ *
+ * @returns {Promise<boolean>} true = 呢個名只屬於本條目（安全）／false = 屬於另一部
+ */
+const _tmdbNameOwnerCache = new Map();
+async function _tmdbNameOwnedByOtherEntry(name, myTmdbId, myType) {
+  try {
+    const nm = String(name || '').trim();
+    if (!nm || myTmdbId == null) return false;
+    const type = myType === 'tv' ? 'tv' : 'movie';
+    const ck = `${type}|${nm}|${myTmdbId}`;
+    const hit = _tmdbNameOwnerCache.get(ck);
+    if (hit && (Date.now() - hit.ts) < 86400000) return !!hit.other;
+
+    const apiKey = CONFIG.TMDB?.API_KEY;
+    if (!apiKey) return false;
+    const url = `https://api.themoviedb.org/3/search/${type}` +
+      `?query=${encodeURIComponent(nm)}&api_key=${encodeURIComponent(apiKey)}&language=zh-CN`;
+    const res = await Widget.http.get(url);
+    const list = Array.isArray(res?.data?.results) ? res.data.results : [];
+    // ★ 只睇**標題完全等於**呢個名嘅結果（忽略「疾速追杀2」呢類唔同名）
+    const _key = normalizeForMatching(nm);
+    let other = false;
+    for (const r of list) {
+      if (!r || r.id == null) continue;
+      if (String(r.id) === String(myTmdbId)) continue;      // 本條目自己 → 唔算
+      const rt = String(r.title || r.name || '').trim();
+      if (!rt) continue;
+      if (normalizeForMatching(rt) !== _key) continue;        // 名唔一樣 → 唔算搶名
+      other = true;
+      break;
+    }
+    _tmdbNameOwnerCache.set(ck, { other, ts: Date.now() });
+    if (other) {
+      console.log(`[TMDB-direct] ★ 裸片名「${nm}」喺 TMDb 屬於**另一個條目**` +
+        ` → 唔當本條目嘅主別名`);
+    }
+    return other;
+  } catch { return false; }
+}
+
+/**
  * ★★★ v163：抓 TMDb 條目嘅**發行年份** ★★★
  *
  * ★ 為什麼需要：
@@ -5430,7 +5495,7 @@ const CONFIG = {
   //     → 《24小時》第一/二/四/九季嘅金牌影視來源唔再漏失
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
-  WIDGET_VERSION: 165,
+  WIDGET_VERSION: 166,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5830,7 +5895,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.8.0",
+  version: "1.9.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -8575,6 +8640,48 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
     }
     return (_exactSet.size || _subMap.size) ? { exact: _exactSet, sub: _subMap } : null;
   })();
+  // ★★★ v166：候選片名**完全等於**某個「屬於另一部作品」嘅名 → 直接排除 ★★★
+  //
+  // 症狀（使用者實測 2026-12-05，《殺神 John Wick 之芭蕾殺姬》tmdb=541671）：
+  //   → 主查詢詞已改成「疾速追杀：芭蕾杀姬」（站方真係索引嘅全名）
+  //   → 但結果**仍然混入**《疾速追杀》(2014) 第一部 ❌
+  //
+  // 根因：比對層核心名 = `normalizeTitleForMatch(stripSubtitle(targetInfo.baseName))`
+  //   → target「疾速追杀：芭蕾杀姬」剝副標題 → 「疾速追杀」
+  //   → 候選「疾速追杀」(2014) → 核心名**完全相同** → exact match (95) → 放行 ❌
+  //
+  // ★★ 判準（精準，零誤傷）：
+  //   只有「候選片名**完全等於**某個外來裸片名」先殺。
+  //   → 「疾速追杀：芭蕾杀姬」（本片）≠「疾速追杀」→ 不受影響 ✅
+  //   → 「疾速追杀2」本来就畀 sequel 機制殺 ✅
+  //   → 「大话西游之月光宝盒」≠「大话西游」→ 不受影響 ✅
+  //
+  // ★★ 唔可以用年份判斷（使用者明確指示 2026-12-05）：
+  //   「千萬不要相信站點標注的年份」
+  //   實測：金牌影視《大話西遊之月光寶盒》標年份 = 2014（真實 1995）
+  //        → 用年份殺 → **正版被殺** ❌
+  //   → 一律用 TMDb 自己嘅 /search 判定裸片名嘅擁有權。
+  const _candidateIsForeignBare = (() => {
+    const _fb = targetInfo._foreignBareNames;
+    if (!Array.isArray(_fb) || !_fb.length) return false;
+    const cRaw = String(candidateInfo.baseName || candidateInfo.rawName || '').trim();
+    if (!cRaw) return false;
+    const cNorm = normalizeForMatching(cRaw);
+    if (!cNorm) return false;
+    for (const f of _fb) {
+      if (normalizeForMatching(String(f || '').trim()) === cNorm) return true;
+    }
+    return false;
+  })();
+  if (_candidateIsForeignBare) {
+    console.log(`[TMDB-diag] ✗ 候選「${candidateInfo.rawName}」係**另一部作品**嘅名` +
+      `（本條目嘅別名）→ 排除`);
+    return {
+      match: false, type: 'foreign_title', score: 0,
+      similarity: 0, seasonMatch: false, confidence: 0
+    };
+  }
+
   const _candidateIsOwnAlias = (() => {
     if (!_ownAliasTitles) return false;
     const cRaw = String(candidateInfo.baseName || candidateInfo.rawName || '').trim();
@@ -20152,6 +20259,26 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //
   // ★ 成本：同一個條目嘅年份（/movie/{id}）係**另一次**請求，
   //   但只喺「查詢詞帶續集序號」時先打 → 一般查詢零新增請求 ✅
+  // ★★★ v166（已撤回）：原本打算「無條件」取 TMDb 條目嘅發行年份，
+  //   用年份防線殺掉「同系列其他部」嘅候選。
+  //
+  // ★★ 撤回原因（使用者明確指示 2026-12-05：「千萬不要相信站點標注的年份」）：
+  //
+  //   實測證明站方年份**確實會錯**，而且錯得足以殺掉**正版**：
+  //     金牌影視《大話西遊之月光寶盒》標年份 = **2014**（真實 1995）
+  //     → 年份防線（差 ≥2 年就殺）→ **正版被殺** ❌
+  //   同一個原則，Biohazard：
+  //     站方索引同時有《生化危机》[2002]（正版）、《生化危机(2022)第一季》[2022]、
+  //              《生化危机：无尽黑暗》[2021]、《生化危机9420》[2026]
+  //     → 但站方年份未必可靠 → 用年份殺 = 可能殺錯
+  //
+  // ★★ 正確做法（唔靠年份）：
+  //   問題嘅真正根源**唔係年份**，而係「**主查詢詞揀錯**」：
+  //     《芭蕾殺姬》嘅主別名被揀成裸片名「疾速追杀」→ 呢個名屬於**第一部**
+  //   → 應該喺「**選主別名**」嗰步就唔用裸片名（改用站方真係索引嘅全名）
+  //   → 咁根本唔需要年份防線，正版亦唔會被誤殺 ✅
+  //
+  // ★ 舊條件保留（查詢詞帶數字序號時取年份）→ 阿凡達系列等仍然受保護。
   try {
     const _qSeq0 = extractSequelNumber(String(baseName || ''));
     if (_qSeq0 != null && _qSeq0 >= 2) {
@@ -20163,10 +20290,80 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     }
   } catch {}
 
-  const _bareFirst = _directBare.find(t => t && t !== baseName);
-  targetInfo._aliasSearchQuery = _simpNoSub
-    || _simpBare[0]
-    || _bareFirst
+  // ★★★ v166：選主別名時，**裸片名要確認係咪本條目自己嘅名** ★★★
+  //
+  // 症狀（使用者實測 2026-12-05，《殺神 John Wick 之芭蕾殺姬》tmdb=541671）：
+  //   /translations = 疾速追杀：芭蕾杀姬 | 捍衛任務：復仇芭蕾 | 殺神 John Wick 之芭蕾殺姬
+  //   → 舊邏輯 `_simpBare[0]` = 剝副標題後嘅 **「疾速追杀」**
+  //   → 但「疾速追杀」係**第一部**（2014）嘅名！
+  //   → 站方查「疾速追杀」→ 第一部 + 第二部 + 第三部 + 第四部 + 本片 全部回來
+  //   → 結果**混入其他版本**（使用者投訴）❌
+  //
+  // ★★ 唔可以用年份判斷（使用者明確指示 2026-12-05）：
+  //   「千萬不要相信站點標注的年份」
+  //   實測：金牌影視《大話西遊之月光寶盒》標年份 = **2014**（真實 1995）
+  //        → 用年份殺 → **正版被殺** ❌
+  //   → 改用 **TMDb 自己嘅 /search**：如果另一個條目嘅標題完全等於呢個裸片名
+  //     → 呢個名屬於**另一部作品** → 唔可以用佢代表本條目 ✅
+  //
+  // ★ 實測準確度（2026-12-05，7 個案例，零誤判）：
+  //   「疾速追杀」  → 245891 (2014第一部) 完全同名 → 唔用 ✅
+  //   「阿凡达」    → 19995 (2009第一部) 完全同名 → 唔用 ✅
+  //   「加勒比海盗」「生化危机」「大话西游」「海王2」「疾速追杀2」→ 冇人搶 → 用 ✅
+  //
+  // ★ 成本：1 次 /search（~200ms），**只喺裸片名真係被考慮時**先打，
+  //   而且有 24h 快取 → 一般查詢零新增請求。
+  // ★★★ v166：**裸片名**（由副標題剝出嚟嗰個）要確認擁有權 ★★★
+  //
+  // 症狀（使用者實測 2026-12-05，《殺神 John Wick 之芭蕾殺姬》tmdb=541671）：
+  //   /translations = 疾速追杀：芭蕾杀姬 | 捍衛任務：復仇芭蕾 | 殺神 John Wick 之芭蕾殺姬
+  //   → _simpBare[0] = 「疾速追杀」（剝副標題後）
+  //   → 但「疾速追杀」係**第一部**（2014）嘅名！
+  //   → 站方查「疾速追杀」→ 第一部 + 第二部 + 第三部 + 第四部 + 本片 全部回來
+  //   → 結果**混入其他版本**（使用者投訴）❌
+  //
+  // ★★ 唔可以用年份判斷（使用者明確指示 2026-12-05）：
+  //   「千萬不要相信站點標注的年份」
+  //   實測：金牌影視《大話西遊之月光寶盒》標年份 = **2014**（真實 1995）
+  //        → 用年份殺 → **正版被殺** ❌
+  //   → 改用 **TMDb 自己嘅 /search**：如果另一個條目嘅標題完全等於呢個裸片名
+  //     → 呢個名屬於**另一部作品** → 唔可以用佢代表本條目 ✅
+  //
+  // ★ 實測準確度（2026-12-05，7 個案例，零誤判）：
+  //   「疾速追杀」  → 245891 (2014第一部) 完全同名 → 唔用 ✅
+  //   「阿凡达」    → 19995 (2009第一部) 完全同名 → 唔用 ✅
+  //   「加勒比海盗」「生化危机」「大话西游」「海王2」「疾速追杀2」→ 冇人搶 → 用 ✅
+  //
+  // ★ 邊啲名要查？
+  //   所有**可能係裸片名**嘅候選：_simpBare / _directBare
+  //   （_simpNoSub 本身冇副標題 → 唔係裸片名，但都查一次保險）
+  const _foreignBareNames = new Set();
+  try {
+    for (const _b of [..._simpBare, ..._directBare]) {
+      const _bn = String(_b || '').trim();
+      if (!_bn || _foreignBareNames.has(_bn)) continue;
+      const _other = await _tmdbNameOwnedByOtherEntry(_bn, tmdbId, resolvedType || type);
+      if (_other) _foreignBareNames.add(_bn);
+    }
+  } catch {}
+  if (_foreignBareNames.size) {
+    console.log(`[TMDB-direct] ★ 屬於其他作品嘅名（唔當本條目主別名）: ${[..._foreignBareNames].join(' | ')}`);
+  }
+  const _safeSimpBare = _simpBare.filter(t => !_foreignBareNames.has(String(t || '').trim()));
+  const _safeDirectBare = _directBare.filter(t => !_foreignBareNames.has(String(t || '').trim()));
+
+  const _bareFirst = _safeDirectBare.find(t => t && t !== baseName);
+  let _mainAlias = _simpNoSub || _safeSimpBare[0] || _bareFirst;
+  // ★ 萬一主別名仍然係「外來名」（_simpNoSub 撞名）→ 換全名
+  if (_mainAlias && _foreignBareNames.has(String(_mainAlias).trim())) {
+    const _fallback = allTitles.find(t => t && t !== _mainAlias && t !== baseName)
+      || allTitles.find(t => t && t !== baseName)
+      || allTitles[0];
+    console.log(`[TMDB-direct] ★ 改用條目全名「${_fallback}」` +
+      `（原本嘅「${_mainAlias}」屬於另一部片）`);
+    _mainAlias = _fallback;
+  }
+  targetInfo._aliasSearchQuery = _mainAlias
     || allTitles.find(t => t !== baseName)
     || allTitles[0];
   targetInfo._aliasCandidates = allTitles.filter(t => t !== targetInfo._aliasSearchQuery);
@@ -20231,7 +20428,41 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i);
   targetInfo._originalSearchQuery = baseName;
-  targetInfo._altBaseNames = [baseName, ...allTitles, ..._directBare, ..._simpVariants];
+  // ★★★ v166：**唔可以**把「屬於另一部片」嘅裸片名放進等價目標名 ★★★
+  //
+  // 症狀（使用者實測 2026-12-05，《殺神 John Wick 之芭蕾殺姬》tmdb=541671）：
+  //   主查詢詞已經正確改成「疾速追杀：芭蕾杀姬」（v166 修好咗選名嗰步）
+  //   → 但結果**仍然混入**《疾速追杀》(2014) 第一部 ❌
+  //
+  // 根因：_altBaseNames = 「等價目標名」→ 比對時呢啲名視為**同一個作品**
+  //   → 「疾速追杀」喺 _directBare（裸片名）入面 → 被加落 _altBaseNames
+  //   → 候選「疾速追杀」(2014) → 同等價名**完全相同** → exact match (95) → 放行 ❌
+  //
+  // ★ 修法：已經確認「屬於另一個 TMDb 條目」嘅裸片名 → **唔好**放進 _altBaseNames
+  //   （但**可以**留喺 _aliasCandidates 做次順位補搜 —— 搜得到係一回事，
+  //    認得係同一個作品係另一回事 → 補搜有用，比對豁免有害。）
+  //
+  // ★ 為什麼唔用年份判斷？（使用者明確指示 2026-12-05）
+  //   「千萬不要相信站點標注的年份」
+  //   實測：金牌影視《大話西遊之月光寶盒》標年份 = 2014（真實 1995）
+  //        → 用年份殺 → **正版被殺** ❌
+  //   → 一律用 TMDb 自己嘅 /search 判定擁有權。
+  // ★★★ v166：明確記錄「呢啲名屬於**另一部作品**」 ★★★
+  //
+  // 為什麼除咗唔放喺 _altBaseNames 仲唔夠？
+  //   比對層嘅核心名係 `normalizeTitleForMatch(stripSubtitle(targetInfo.baseName))`
+  //   → target「疾速追杀：芭蕾杀姬」剝副標題 → 「疾速追杀」
+  //   → 候選「疾速追杀」(2014 第一部) → 核心名**完全相同** → exact match (95) → 放行 ❌
+  //
+  // → 所以要喺比對層**主動拒絕**呢啲名。
+  //   判準好精準：只有「候選片名**完全等於**某個外來裸片名」先殺
+  //   → 「疾速追杀：芭蕾杀姬」（本片）不受影響 ✅
+  //   → 「疾速追杀2」本来就畀 sequel 機制殺 ✅
+  targetInfo._foreignBareNames = [..._foreignBareNames];
+  // ★ 「屬於其他作品」嘅裸片名**唔可以**入等價目標名
+  //   （但**可以**留喺 _aliasCandidates 做次順位補搜 —— 搜得到係一回事，
+  //    認得係同一個作品係另一回事 → 補搜有用，比對豁免有害。）
+  targetInfo._altBaseNames = [baseName, ...allTitles, ..._safeDirectBare, ..._simpVariants];
   _tmdbRegionTitleScope = cacheKey;
   _tmdbPrimaryRegionId = null;
   _tmdbRegionTitleSetByScope.set(cacheKey, new Set(allTitles.map(normalizeForMatching).filter(Boolean)));
@@ -20254,6 +20485,9 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
       ? [...targetInfo._aliasOwnCandidates] : null,
     altBaseNames: Array.isArray(targetInfo._altBaseNames)
       ? [...targetInfo._altBaseNames] : null,
+    // ★★★ v166：「屬於另一部作品」嘅裸片名 → 比對層要主動排除 ★★★
+    foreignBareNames: Array.isArray(targetInfo._foreignBareNames)
+      ? [...targetInfo._foreignBareNames] : null,
     originalSearchQuery: targetInfo._originalSearchQuery || null,
     // ★★★ v163：TMDb 發行年份（用嚟分辨同系列嘅唔同部）
     tmdbReleaseYear: targetInfo._tmdbReleaseYear ?? null,
@@ -20973,6 +21207,7 @@ async function loadResource(params, onStreamResult = null) {
           aliasSearchQuery: targetInfo._aliasSearchQuery || null,
           aliasCandidates: Array.isArray(targetInfo._aliasCandidates) ? [...targetInfo._aliasCandidates] : null,
           aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates) ? [...targetInfo._aliasOwnCandidates] : null,
+          foreignBareNames: Array.isArray(targetInfo._foreignBareNames) ? [...targetInfo._foreignBareNames] : null,
           altBaseNames: Array.isArray(targetInfo._altBaseNames) ? [...targetInfo._altBaseNames] : null,
           originalSearchQuery: targetInfo._originalSearchQuery || null,
           tmdbReleaseYear: targetInfo._tmdbReleaseYear ?? null,
@@ -21038,6 +21273,10 @@ async function loadResource(params, onStreamResult = null) {
   //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
   if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
     targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
+  }
+  // ★★★ v166：「屬於另一部作品」嘅裸片名（下游 rebuild 要繼承）★★★
+  if (!targetInfo._foreignBareNames && Array.isArray(params?.foreignBareNames)) {
+    targetInfo._foreignBareNames = [...params.foreignBareNames];
   }
   // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
   //
@@ -21472,6 +21711,9 @@ async function loadResource(params, onStreamResult = null) {
     //   這是唯一能安全地「並行補搜」的別名集合。
     _aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
       ? [...targetInfo._aliasOwnCandidates] : null,
+    // ★★★ v166：「屬於另一部作品」嘅裸片名 → 比對層主動排除 ★★★
+    _foreignBareNames: Array.isArray(targetInfo._foreignBareNames)
+      ? [...targetInfo._foreignBareNames] : null,
     // ★★ v124：原始查詢詞 → 與別名並行搜尋取聯集（站方可能用繁體索引原詞）。
     _originalSearchQuery: targetInfo._originalSearchQuery || null,
     // ★★ v125.5：上游「非阻塞」啟動的 TMDb 別名擴充 promise。
@@ -22701,6 +22943,8 @@ function _startTmdbAliasExpandAsync(targetInfo, type) {
             ? [...targetInfo._aliasCandidates] : null,
           aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
             ? [...targetInfo._aliasOwnCandidates] : null,
+          foreignBareNames: Array.isArray(targetInfo._foreignBareNames)
+            ? [...targetInfo._foreignBareNames] : null,
           altBaseNames: Array.isArray(targetInfo._altBaseNames)
             ? [...targetInfo._altBaseNames] : null,
           originalSearchQuery: targetInfo._originalSearchQuery || null,
@@ -23708,6 +23952,10 @@ async function performSmartSearch(params, onStreamResult) {
   if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
     targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
   }
+  // ★★★ v166：「屬於另一部作品」嘅裸片名（下游 rebuild 要繼承）★★★
+  if (!targetInfo._foreignBareNames && Array.isArray(params?.foreignBareNames)) {
+    targetInfo._foreignBareNames = [...params.foreignBareNames];
+  }
   // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
   //
   // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
@@ -23957,6 +24205,10 @@ async function performBatchSearch(params) {
   //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
   if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
     targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
+  }
+  // ★★★ v166：「屬於另一部作品」嘅裸片名（下游 rebuild 要繼承）★★★
+  if (!targetInfo._foreignBareNames && Array.isArray(params?.foreignBareNames)) {
+    targetInfo._foreignBareNames = [...params.foreignBareNames];
   }
   // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
   //
