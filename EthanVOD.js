@@ -636,12 +636,6 @@ const _tmdbPrimaryTitleMap = new Map();
 //   key=`${base}|${type}` → string[]
 //   ★ 與 _tmdbSiblingAliasMap 的差別：這份**不含**其他條目的名稱。
 const _tmdbOwnAliasMap = new Map();
-// ★★★ v164：**系列本體名**（裸片名）專屬 map。
-//   key=`${base}|${type}` → string[]
-//   ★ 與 _tmdbOwnAliasMap 的差別：這份**不參與別名評分**，
-//     只在 wave 2 作為「額外並行查詢詞」→ 純加法、零倒退。
-//   （v164 初版把它塞進 aliases → 裸片名贏得評分 → 取代原詞 → 《哪吒》倒退。）
-const _tmdbBareSeriesAliasMap = new Map();
 // ★★ v124：同名其他條目的地區標題（次順位候選）。
 //   key=`${base}|${type}` → string[]
 //   ★ 這是「同一片名、不同作品」的別名（實測：「水行俠」同時是
@@ -1879,49 +1873,6 @@ function _stripSeriesNumberFromTitle(title) {
   });
 
   return t.trim() || String(title || '').trim();
-}
-
-/**
- * ★★★ v164：從「X之Y」命名法的片名推導出**系列本體名**（裸片名） ★★★
- *
- * 背景（實測 2026-12-04，查《大話西遊》）：
- *   TMDb 命中條目 id=13345（1995 第一部），其 alternative_titles **沒有**裸片名
- *   「大话西游」，只有「**大话西游之月光宝盒**」。
- *   → 站方索引的卻是「**大话西游**」（裸片名）：
- *       「大话西游之月光宝盒」→ 電影天堂 1 筆 / 優質資源 1 筆
- *       「大话西游」          → 電影天堂 6 筆 / 優質資源 6 筆
- *       「西游记之大圣归来」  → 電影天堂 1 筆
- *       「西游记」            → 電影天堂 20 筆 / 優質資源 20 筆
- *   → 裸片名的站方覆蓋率是完整名的 6~20 倍 → **必須另外送一次**。
- *
- * 為什麼 _stripSeriesNumberFromTitle 剝不出來？
- *   它只剝「**冒號**副標題」與「**結尾數字**」→ 「大话西游之月光宝盒」原樣返回。
- *   「X之Y」是中文慣用的**系列命名**（「西遊記第壹佰零壹回之月光寶盒」「魁拔之萬不得已」）
- *   → 需要另一條規則。
- *
- * ★ 三道閘門（全部通過才回傳，否則回傳 ''）：
- *   A. 左半必須**全是漢字**且 ≥2 字
- *      → 排除「hero之死」「Casablanca 之恋」等英文片名
- *   B. 右半不得再含「之」或「：」，且長度 >2
- *      → 排除多層嵌套（「大話西遊之月光寶盒之…」）與副標題詞（「铃芽之旅」「巴顿之传」）
- *   C. 剝出的裸片名必須通過 _isStrippedSeriesNameSameWork
- *      → 續集第二部以上（「加勒比海盗2：聚魂棺」）不會被剝成第一部
- *
- * ★ 回傳 '' = 不推導（呼叫端就唔會送出這個查詢詞）。
- */
-function _deriveSeriesBareName(title) {
-  const t = String(title || '').trim();
-  if (!t) return '';
-  // 閘門 A：左半全是漢字、≥2 字
-  const m = t.match(/^([一-鿿]{2,})之(.+)$/);
-  if (!m) return '';
-  const head = m[1];
-  const tail = m[2];
-  // 閘門 B-1：右半不得再含「之」或「：」（只剝一層）
-  if (/[之:：]/.test(tail)) return '';
-  // 閘門 B-2：右半太短 → 多數是副標題詞（「之旅」「之传」「之愛」）而非系列名
-  if (tail.length <= 2) return '';
-  return head;
 }
 
 /**
@@ -3249,19 +3200,6 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   //
   //   → 並行補搜（alt alias）**只能用 ①②**。
   const ownAliases = [];
-  // ★★★ v164：**系列本體名**（裸片名）**專屬清單** ★★★
-  //
-  // ★ 為什麼要獨立一個清單（而不是塞進 aliases）？
-  //   `aliases` 是 tryExpand 的**評分池** → 裡面的名字會互相競爭，
-  //   最高分的那個會**取代**原始查詢詞。
-  //   v164 初版把裸片名塞進 aliases → 實測《哪吒之魔童降世》倒退：
-  //     裸片名「哪吒」比完整名短 → 拿到 primary 加成 → 勝出
-  //     → 查詢詞被換成「哪吒」→ 站方回的是 1983/1986 年那兩部
-  //     → 完整名「哪吒之魔童降世」的 5 筆**全失**（基準 5 → v164 2）❌
-  //
-  // ★ 正確做法：裸片名只當「**額外並行查詢詞**」，
-  //   絕不參與別名競爭、絕不取代原始查詢詞 → 純加法、零倒退。
-  const bareSeriesAliases = [];
   const pushAlias = (s, isOwn = true) => {
     const t = String(s || '').trim();
     if (!t) return;
@@ -3441,37 +3379,6 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
         `→ 不列為「本條目專屬」（避免並行補搜撈回第一部）`);
     }
   }
-
-  // ★★★ v164：「X之Y」系列命名法的**系列本體名** ★★★
-  //
-  // 問題（實測 2026-12-04，查《大話西遊》）：
-  //   TMDb id=13345 的 alternative_titles **沒有**裸片名「大话西游」，
-  //   只有「大话西游之月光宝盒」→ 而站方索引的偏偏是「大话西游」
-  //     「大话西游之月光宝盒」→ 電影天堂 1 筆
-  //     「大话西游」          → 電影天堂 6 筆 / 優質資源 6 筆
-  //   → 裸片名的站方覆蓋率是完整名的 6~20 倍，必須另外送一次。
-  //
-  // ★★★ v164.1（修《哪吒之魔童降世》倒退）：**收進專屬清單，不收進 aliases** ★★★
-  //   v164 初版用 pushAlias(_bareSeriesName, true) → 進了 aliases
-  //   → aliases 是 tryExpand 的評分池 → 裸片名（短）贏得 primary 加成
-  //   → **取代**了原始查詢詞 → 查「哪吒之魔童降世」變成查「哪吒」
-  //   → 站方回 1983/1986 那兩部 → 完整名的 5 筆全失（5 → 2）❌
-  //   → 現在只進 bareSeriesAliases（**不參與評分、不取代原詞**）
-  //     → 純加法：裸片名另外並行送一次，原始查詢詞原封不動 ✅
-  //
-  // ★ 續集安全：必須通過 _isStrippedSeriesNameSameWork
-  //   （序號 ≥2 的續集不會被剝成第一部 —— 那是另一部作品）。
-  try {
-    const _bareSeriesName = _deriveSeriesBareName(_hitRawName);
-    if (_bareSeriesName && _bareSeriesName !== _hitRawName) {
-      const _bareSeriesIsSameWork = _isStrippedSeriesNameSameWork(_hitRawName, _bareSeriesName);
-      if (_bareSeriesIsSameWork && !bareSeriesAliases.includes(_bareSeriesName)) {
-        bareSeriesAliases.push(_bareSeriesName);
-        console.log(`[TMDB-diag] ★ v164 補「系列本體名」: 「${_hitRawName}」→「${_bareSeriesName}」` +
-          `（站方常索引裸片名，覆蓋率遠高於完整名）`);
-      }
-    }
-  } catch {}
 
   // 從合併結果裡，把其他高相似度條目的簡體名也收進來（多一個候選）
   //   ★ 只收「與 hit 同一部作品」的衍生條目，例如：
@@ -3756,17 +3663,13 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   // ★★ v125.4：把「本條目自己」的別名**另外**存進 cache。
   //   → tryExpand 取它當「可安全並行補搜」的候選集合。
   _tmdbOwnAliasMap.set(cacheKey, [...ownAliases]);
-  // ★★★ v164：**系列本體名**（裸片名）另存一份 ★★★
-  //   ★ 必須**獨立**存放：它不能進 aliases（會參與別名評分 → 取代原詞 → 倒退）
-  //   → 只在 wave 2 作為「額外並行查詢詞」使用。
-  _tmdbBareSeriesAliasMap.set(cacheKey, [...bareSeriesAliases]);
   _tmdbAliasCache.set(cacheKey, {
     aliases: [...aliases], siblings: [..._siblingAliases],
-    own: [...ownAliases], bare: [...bareSeriesAliases], ts: Date.now(),
+    own: [...ownAliases], ts: Date.now(),
   });
   _tmdbAliasRecent.set(cacheKey, {
     aliases: [...aliases], siblings: [..._siblingAliases],
-    own: [...ownAliases], bare: [...bareSeriesAliases], ts: Date.now(),
+    own: [...ownAliases], ts: Date.now(),
   });
   _enforceTmdbAliasCacheLimit();
   _storeTmdbAliasCache(cacheKey, [..._allAliases]).catch(() => {});
@@ -5515,7 +5418,7 @@ const CONFIG = {
   //     → 《24小時》第一/二/四/九季嘅金牌影視來源唔再漏失
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
-  WIDGET_VERSION: 163,
+  WIDGET_VERSION: 164,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5915,7 +5818,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.6.0",
+  version: "1.7.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -8583,6 +8486,119 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
     }
   }
 
+  // ★★★ v164：候選片名命中「本條目自己的別名」→ 必定是同一部作品 ★★★
+  //
+  // 症狀（使用者回報 2026-12-04）：查《大話西遊》（1995 第一部）
+  //   → TMDb 主命中條目 = movie/13345 → 自己的簡體名 = 「大话西游之月光宝盒」
+  //   → 站方索引的**正片**就是這個名字 → 應該命中
+  //   → 但結果只有山寨劇《大話大話西遊》（2024, 24 集），正片反而消失 ❌
+  //
+  // 根因（見下方 title_prefix_conflict 規則）：前綴衝突規則把
+  // 「之」與「的」**刪掉**再比對 →
+  //   target  「大話西遊」 → 核心「大话西游」
+  //   candidate「大话西游之月光宝盒」→ 核心「大话西游月光宝盒」
+  //   → 多出「月光宝盒」、無標點 → 判成「另一部作品」→ **殺掉正片** ❌
+  //   （而山寨劇「大话大话西游」因為詞重複不滿足 startsWith → 反而通過）
+  //
+  // ★ 為什麼「本條目自己的別名」是可靠的判別依據：
+  //   TMDb 把系列**每一部建成獨立條目**（13345 第一部 / 21835 第二部 / …），
+  //   別名是**條目專屬**的 → 命中 own 集合 = 站方這個名字就是這一部作品。
+  //   實測 18 部片 own ∩ sibling 皆為空（互斥）→ 可安全當「同一部」證據。
+  //
+  // ★ 為什麼不用 sibling 集合來擋（試過，會造成大量倒退）：
+  //   查《名偵探柯南》（電視劇）→ TMDb 主命中是某部**電影**
+  //   → sibling = 其他 6 部電影 → 若照 sibling 全擋，站方那 20 部正片
+  //   （動漫 + 19 部劇場版）會被砍到只剩 2 筆 ❌ 違反「不減影片數目」。
+  //   → 所以只做「own 豁免」（放行正片），**不做 sibling 硬擋**。
+  //
+  // ★ 比對方式：候選片名**去掉副標題後**與 own 別名逐一比對。
+  //   站方可能把副標題寫成別的樣子（「大话西游之月光宝盒 2014」），
+  //   但主片名必須一致 → 用 stripSubtitle 後的核心片名比。
+  const _ownAliasTitles = (() => {
+    const _raw = targetInfo._aliasOwnCandidates;
+    if (!Array.isArray(_raw) || !_raw.length) return null;
+    // ★★★ v164：**分開兩個集合** ★★★
+    //
+    //   _exactSet → 完整片名（own 別名原樣）→ 可以直接比對
+    //   _subMap   → 「主片名+副標題」拆開嘅對照 → 只喺候選**副標題一致**時用
+    //
+    // ★ 為什麼要分開？兩個真實反例：
+    //
+    //   反例 1（大話西遊）：
+    //     own = ["大话西游之月光宝盒", "大話西遊", …]
+    //     → 候選「大话西游：缘起」（**另一部作品** 2022）剝副標題後 = "大话西游"
+    //     → 若果淨比「核心名」→ 命中 → **放行錯片** ❌
+    //
+    //   反例 2（名偵探柯南）← 實測真實 bug：
+    //     own = ["名侦探柯南：高速公路的堕天使", "名偵探柯南", …]
+    //     → core = "名侦探柯南"（**系列名**，唔係副標題）
+    //     → 候選「名侦探柯南：银翼的魔术师」（**另一部電影** 2004）
+    //       剝副標題後 = "名侦探柯南" → 命中 core → **放行 19 部劇場版** ❌
+    //     → 結果《名偵探柯南》電視劇被推去第 17 位，頭 16 個全部係電影
+    //
+    // ★ 正確做法：own 別名帶冒號 → 拆成 (主片名, 副標題)。
+    //   候選要命中 → **主片名相同 AND 副標題相同**。
+    //   「名侦探柯南：高速公路的堕天使」→ ("名侦探柯南", "高速公路的堕天使")
+    //   候選「名侦探柯南：银翼的魔术师」→ ("名侦探柯南", "银翼的魔术师")
+    //   → 主片名相同但副標題唔同 → **唔命中** ✅
+    const _exactSet = new Set();
+    const _subMap = new Map();   // 主片名 → Set(副標題)
+    for (const a of _raw) {
+      const s = String(a || '').trim();
+      if (!s) continue;
+      const norm = normalizeTitleForMatch(s);
+      if (!norm) continue;
+      _exactSet.add(norm);
+      // 只有「自己帶冒號副標題」的別名 → 拆出 (主片名, 副標題)
+      if (/[:：]/.test(s)) {
+        try {
+          const head = normalizeTitleForMatch(String(s).split(/[:：]/)[0]);
+          const sub = normalizeTitleForMatch(String(s).split(/[:：]/).slice(1).join(':'));
+          if (head && sub) {
+            if (!_subMap.has(head)) _subMap.set(head, new Set());
+            _subMap.get(head).add(sub);
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    return (_exactSet.size || _subMap.size) ? { exact: _exactSet, sub: _subMap } : null;
+  })();
+  const _candidateIsOwnAlias = (() => {
+    if (!_ownAliasTitles) return false;
+    const cRaw = String(candidateInfo.baseName || candidateInfo.rawName || '').trim();
+    if (!cRaw) return false;
+    const cNorm = normalizeTitleForMatch(cRaw);
+    if (cNorm && _ownAliasTitles.exact.has(cNorm)) return true;
+    // ★ 候選帶冒號副標題 → 主片名 + 副標題**都要**同 own 別名一致
+    //   （淨係主片名一致唔夠：「名侦探柯南：银翼的魔术师」≠「名侦探柯南：高速公路的堕天使」）
+    if (/[:：]/.test(cRaw)) {
+      try {
+        const cHead = normalizeTitleForMatch(String(cRaw).split(/[:：]/)[0]);
+        const cSub = normalizeTitleForMatch(String(cRaw).split(/[:：]/).slice(1).join(':'));
+        if (cHead && cSub) {
+          const subs = _ownAliasTitles.sub.get(cHead);
+          if (subs && subs.has(cSub)) return true;
+        }
+      } catch { /* ignore */ }
+    }
+    return false;
+  })();
+
+  // ★★★ v164：own 別名命中的候選 → 相似度視為「完全命中」 ★★★
+  //
+  // 場景：target「大話西遊」對 candidate「大话西游之月光宝盒」
+  //   → 裸名相似度只有 0.5（「大话西游」4 字 vs「大话西游之月光宝盒」9 字）
+  //   → 低於 LOOSE 門檻 → 就算前面所有規則都放行，最後仍會被判 none。
+  //
+  // ★ 但這個候選名是 TMDb **movie/13345（就是第一部）自己**的簡體名
+  //   → 它**就是**使用者要找的那部片 → 相似度應該是 1.0。
+  //   （「大话西游之月光宝盒」對 own 別名「大话西游之月光宝盒」→ 相似度 1.0 ✅）
+  //
+  // ★ 只在「確實命中 own 別名集合」時才覆蓋 → 其他候選的相似度完全不變。
+  if (_candidateIsOwnAlias) {
+    similarity = 1;
+  }
+
   //
   // ★★★ v163：年份檢查（唯一可靠嘅「同系列唔同部」判別依據）★★★
   //
@@ -8684,6 +8700,15 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
   //     - 「無間道風雲：解密風雲」→ 多出「風雲：解密風雲」（含「：」）→ 副標題 → 不擋 ✓
   //     - 「那些年，我們一起追過的女孩」→ 多出含「，」→ 副標題 → 不擋 ✓
   if (targetSequelNorm === null && candidateSequel === null) {
+    // ★★★ v164：候選片名命中「本條目自己的別名」→ 豁免本規則 ★★★
+    //
+    // 「大话西游之月光宝盒」對「大話西遊」：前綴規則會殺掉正片
+    //   （因為「之」被刪掉 → 尾巴「月光宝盒」無標點 → 判成另一部片）。
+    //   但這個名字是 TMDb **movie/13345（就是第一部）自己的**簡體名
+    //   → 站方用它索引**正是我們要找的那一部** → 必須放行。
+    //
+    // ★ 只豁免「own 別名命中」這一種情況，其餘行為完全不變 → 零倒退風險。
+    if (!_candidateIsOwnAlias) {
     const _tPrefix = normalizeTitleForMatch(stripSubtitle(targetInfo.baseName))
       .replace(_FINAL_SEASON_MARKER_RE_G, '')
       .replace(/的|之/g, '');
@@ -8704,6 +8729,7 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
           confidence: 0
         };
       }
+    }
     }
   }
 
@@ -9137,12 +9163,20 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
           && _seasonNumOk && _yearOk;
 
         if (!sameWorkWithSubtitle && !_subtitleSameWork) {
+          // ★★★ v164：候選命中「本條目自己的別名」→ 豁免 spin_off ★★★
+          //
+          // 「大话西游之月光宝盒」對「大話西遊」：副標題是「之」型（不是「：」型）
+          //   → sameWorkWithSubtitle 不成立 → 判 spin_off → 正片被殺 ❌
+          //   但這個名字是 TMDb movie/13345（第一部）**自己**的簡體名
+          //   → 站方用它索引**正是我們要找的那部** → 必須放行。
+          if (!_candidateIsOwnAlias) {
           return {
             match: false, type: 'spin_off', score: 0,
             similarity: similarity, seasonMatch: false,
             targetSub: '', candidateSub: candidateSub,
             confidence: 0
           };
+          }
         }
       }
 
@@ -20044,33 +20078,6 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
     }
   } catch {}
 
-  // ★★★ v164：**系列本體名**（裸片名）→ 專屬清單 ★★★
-  //   ★ 只作「額外並行查詢詞」→ 純加法、零倒退。
-  //   ★ 絕不併入 _aliasOwnCandidates / _aliasCandidates（那兩個池子會參與評分
-  //     → 裸片名勝出 → 取代原詞 → 《哪吒之魔童降世》倒退 5→2 ❌）
-  //   ★ 這裡用「X之Y」推導（「大話西游之月光宝盒」→「大话西游」）→
-  //     direct-ID 路徑（由 Rex 詳情頁帶 tmdb:<id>）同樣受益。
-  const _bareSeriesCands = [];
-  for (const t of allTitles) {
-    const x = String(t || '').trim();
-    if (!x) continue;
-    let b = '';
-    try { b = _deriveSeriesBareName(x); } catch { b = ''; }
-    if (!b || b === x) continue;
-    // ★ 續集安全
-    let sameWork = false;
-    try { sameWork = _isStrippedSeriesNameSameWork(x, b); } catch { sameWork = false; }
-    if (!sameWork) continue;
-    if (_bareNameIsUnsafeForEntry(b, allTitles)) continue;
-    const bs = convertChinese(b, false) || b;
-    if (!_bareSeriesCands.includes(bs)) _bareSeriesCands.push(bs);
-  }
-  if (_bareSeriesCands.length) {
-    targetInfo._bareSeriesCandidates = _bareSeriesCands;
-    console.log(`[TMDB-direct] 另存系列本體名候選 ${JSON.stringify(_bareSeriesCands)}` +
-      `（只作額外並行查詢詞，不參與別名評分）`);
-  }
-
   const _bareFirst = _directBare.find(t => t && t !== baseName);
   targetInfo._aliasSearchQuery = _simpNoSub
     || _simpBare[0]
@@ -20087,7 +20094,26 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //    ③ **裸片名**（v149.2：站方通常索引裸片名 → 副標題版落空時的退路）
   //    其餘地區標題不再進行「次順位別名補搜」——實測《鐵甲奇俠》長尾由
   //    jpyy adapter 的 12 筆模糊候選造成 2.5s 額外延遲，且會誤帶《鋼鐵巨人》。
-  targetInfo._aliasOwnCandidates = [];
+  //
+  // ★★★ v164：**唔可以清空 _aliasOwnCandidates** ★★★
+  //
+  // 背景（使用者指出）：REX 直接傳 tmdbId → 我哋已經由 /translations
+  //   知道**呢一部作品嘅中國別名** → 站方索引嘅就係嗰個名。
+  //   實測（大話西遊, tmdb=13345 = 第一部）：
+  //     _aliasSearchQuery  = "大话西游之月光宝盒"   ← 站方索引嘅名 ✅
+  //     _tmdbOwnAliasMap   = ["大话西游之月光宝盒", …] ← 有資料 ✅
+  //     _aliasOwnCandidates = []                      ← 被清空 ❌ ← 根因
+  //
+  // 後果：比對層（isSmartSeriesMatch）攞唔到「本條目自己嘅名」→
+  //   只能靠**片名字串形狀**去猜（「之」副標題 = 另一部片？）→
+  //   → 把**正片**「大话西游之月光宝盒」當成另一部片殺掉 ❌
+  //   → 結果只剩山寨劇《大話大話西遊》
+  //
+  // ★ 修正：直接路徑下，allTitles **全部都係同一個 TMDb 條目嘅地區標題**
+  //   → 全部都係「本條目自己」→ 應該保留做 own 清單。
+  //   （title-based fallback 路徑嘅 own 仍然只收「權威地區標題」，
+  //     唔會混埋其他條目 —— 兩條路徑嘅語意唔同，唔可以撈亂。）
+  targetInfo._aliasOwnCandidates = [...allTitles];
   // ★★★ v158：把**繁體名的簡體變體**也加進候選 ★★★
   //
   // 理由：/translations 回傳 TW/HK **繁體**名（「捍衛任務2」「權力遊戲」…），
@@ -20141,9 +20167,6 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
       ? [...targetInfo._aliasCandidates] : null,
     aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
       ? [...targetInfo._aliasOwnCandidates] : null,
-    // ★★★ v164：**系列本體名**（裸片名）→ 只作額外並行查詢詞
-    bareSeriesCandidates: Array.isArray(targetInfo._bareSeriesCandidates)
-      ? [...targetInfo._bareSeriesCandidates] : null,
     altBaseNames: Array.isArray(targetInfo._altBaseNames)
       ? [...targetInfo._altBaseNames] : null,
     originalSearchQuery: targetInfo._originalSearchQuery || null,
@@ -20865,8 +20888,6 @@ async function loadResource(params, onStreamResult = null) {
           aliasSearchQuery: targetInfo._aliasSearchQuery || null,
           aliasCandidates: Array.isArray(targetInfo._aliasCandidates) ? [...targetInfo._aliasCandidates] : null,
           aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates) ? [...targetInfo._aliasOwnCandidates] : null,
-          // ★★★ v164：系列本體名（裸片名）→ 只作額外並行查詢詞
-          bareSeriesCandidates: Array.isArray(targetInfo._bareSeriesCandidates) ? [...targetInfo._bareSeriesCandidates] : null,
           altBaseNames: Array.isArray(targetInfo._altBaseNames) ? [...targetInfo._altBaseNames] : null,
           originalSearchQuery: targetInfo._originalSearchQuery || null,
           tmdbReleaseYear: targetInfo._tmdbReleaseYear ?? null,
@@ -20932,10 +20953,6 @@ async function loadResource(params, onStreamResult = null) {
   //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
   if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
     targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
-  }
-  // ★★★ v164：**系列本體名**（裸片名）→ 只作額外並行查詢詞
-  if (!targetInfo._bareSeriesCandidates && Array.isArray(params?._bareSeriesCandidates)) {
-    targetInfo._bareSeriesCandidates = [...params._bareSeriesCandidates];
   }
   // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
   //
@@ -21370,10 +21387,6 @@ async function loadResource(params, onStreamResult = null) {
     //   這是唯一能安全地「並行補搜」的別名集合。
     _aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
       ? [...targetInfo._aliasOwnCandidates] : null,
-    // ★★★ v164：**系列本體名**（裸片名）→ 只作額外並行查詢詞
-    //   ★ 絕不參與別名評分（否則會取代原詞 → 倒退）
-    _bareSeriesCandidates: Array.isArray(targetInfo._bareSeriesCandidates)
-      ? [...targetInfo._bareSeriesCandidates] : null,
     // ★★ v124：原始查詢詞 → 與別名並行搜尋取聯集（站方可能用繁體索引原詞）。
     _originalSearchQuery: targetInfo._originalSearchQuery || null,
     // ★★ v125.5：上游「非阻塞」啟動的 TMDb 別名擴充 promise。
@@ -22508,22 +22521,6 @@ async function tryExpandWithTMDBAliases(targetInfo, type) {
       .map(x => x.alias)
       .filter((v, i, arr) => arr.indexOf(v) === i)
       .slice(0, 6);
-    // ★★★ v164：**系列本體名**（裸片名）**獨立**交給下游 ★★★
-    //   ★ 絕對不能併進 _aliasOwnCandidates（那個池子會參與「裸片名優先」的挑選）
-    //   ★ 也不能進 _aliasCandidates（那個是別名**評分**池 → 會取代原詞 → 倒退）
-    //   → 只給 wave 2 當「額外並行查詢詞」用。
-    const _bareMapList = _tmdbBareSeriesAliasMap.get(_scopeKey) || [];
-    if (_bareMapList.length) {
-      const _bareCands = _bareMapList
-        .map(b => String(b || '').trim())
-        .filter(b => b && !_candList.includes(b))
-        .filter((v, i, arr) => arr.indexOf(v) === i);
-      if (_bareCands.length) {
-        targetInfo._bareSeriesCandidates = _bareCands;
-        console.log(`[TMDB-diag] tryExpand: 另存系列本體名候選 ${JSON.stringify(_bareCands)}` +
-          `（只作額外並行查詢詞，不參與別名評分）`);
-      }
-    }
     for (const st of _sib) {
       if (!_candList.includes(st)) _candList.push(st);
     }
@@ -22619,9 +22616,6 @@ function _startTmdbAliasExpandAsync(targetInfo, type) {
             ? [...targetInfo._aliasCandidates] : null,
           aliasOwnCandidates: Array.isArray(targetInfo._aliasOwnCandidates)
             ? [...targetInfo._aliasOwnCandidates] : null,
-          // ★★★ v164：系列本體名（裸片名）→ 只作額外並行查詢詞
-          bareSeriesCandidates: Array.isArray(targetInfo._bareSeriesCandidates)
-            ? [...targetInfo._bareSeriesCandidates] : null,
           altBaseNames: Array.isArray(targetInfo._altBaseNames)
             ? [...targetInfo._altBaseNames] : null,
           originalSearchQuery: targetInfo._originalSearchQuery || null,
@@ -23629,10 +23623,6 @@ async function performSmartSearch(params, onStreamResult) {
   if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
     targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
   }
-  // ★★★ v164：**系列本體名**（裸片名）→ 只作額外並行查詢詞
-  if (!targetInfo._bareSeriesCandidates && Array.isArray(params?._bareSeriesCandidates)) {
-    targetInfo._bareSeriesCandidates = [...params._bareSeriesCandidates];
-  }
   // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
   //
   // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
@@ -23882,10 +23872,6 @@ async function performBatchSearch(params) {
   //   （同名其他條目的地區標題是**另一個作品** → 只能 0 筆時逐一試。）
   if (!targetInfo._aliasOwnCandidates && Array.isArray(params?._aliasOwnCandidates)) {
     targetInfo._aliasOwnCandidates = [...params._aliasOwnCandidates];
-  }
-  // ★★★ v164：**系列本體名**（裸片名）→ 只作額外並行查詢詞
-  if (!targetInfo._bareSeriesCandidates && Array.isArray(params?._bareSeriesCandidates)) {
-    targetInfo._bareSeriesCandidates = [...params._bareSeriesCandidates];
   }
   // ★★ v125.3（修正）：平行補搜要用「**使用者原始輸入名**」 ★★
   //
@@ -24698,90 +24684,6 @@ async function performBatchSearch(params) {
     };
     const _altAliasQuery = _computeAltAliasQuery();
 
-    // ★★★ v164：**系列本體名**（裸片名）作為**額外**的查詢詞 ★★★
-    //
-    // 問題（實測 2026-12-04，查《大話西遊》）：
-    //   送出的三個查詢詞是
-    //     ①「大话西游之月光宝盒」（主別名）→ 站方 1 筆
-    //     ②「大話西遊」（原始詞，繁體）      → 站方 0 筆
-    //     ③「西遊記第壹佰零壹回之月光寶盒」（次順位別名，繁體）→ 站方 0 筆
-    //   → 而站方索引的「**大话西游**」（簡體裸片名）**從未送出** → 站方 6 筆全漏。
-    //
-    // ★ 為什麼「裸片名」已經在 ownAliases 裡卻仍然沒送出？
-    //   _computeAltAliasQuery() 每站只送**一個**次順位別名，而且
-    //   「裸片名優先」取的是第一個符合者 → 被排序更前的名字蓋掉。
-    //   ★ 所以這裡**另外**算一個「系列本體名」查詢詞，與次順位別名**並行**送出。
-    //
-    // ★ 純加法（取聯集）：
-    //   - 只**多送**一個查詢詞 → 只可能多結果，不會少結果。
-    //   - 與主別名同一輪（wave 2）並行發出 → **不增加關鍵路徑延遲**。
-    //   - 與次順位別名不同時才送 → 不重複請求。
-    //
-    // ★ 安全：
-    //   - 必須是**簡體**（站方索引的是簡體）→ 繁體名轉不過來就沒用。
-    //   - 必須通過 _isStrippedSeriesNameSameWork（續集不會被剝成第一部）。
-    //   - 必須與主別名/次順位別名/原始詞都不同 → 避免重複請求。
-    //   - 比對時仍由 isSmartSeriesMatch 把關（同系列其他作品會被擋）。
-    const _computeBareSeriesQuery = () => {
-      const _usedAlias = String(targetInfo._aliasSearchQuery || '').trim();
-      const _usedNow = String(targetInfo.searchQuery || '').trim();
-      const _orig = _getOrigSearchQuery();
-      const _alt = _altAliasQuery;
-      // ★★★ v164.1：**優先**用 tryExpand 交來的「系列本體名」清單 ★★★
-      //   （那是 TMDb 條目自己剝出來的裸片名 → 精度最高）
-      //   ★ 絕對不從 _getCandList()（別名評分池）重新推導 ——
-      //     從那裡推導會把「哪吒」這種**別的**片名也撈進來。
-      //   ★ 但保留 fallback：若 tryExpand 沒給（cache 路徑），仍可從候選推導。
-      const _dedicated = Array.isArray(targetInfo._bareSeriesCandidates)
-        ? targetInfo._bareSeriesCandidates.filter(Boolean) : [];
-      // ★ 站方索引的是**簡體** → 候選先轉簡體
-      //   ★ 注意：本身已是簡體的候選也要保留（「大话西游之月光宝盒」本身已是簡體）
-      const _cands = [];
-      for (const raw of (_dedicated.length ? _dedicated : _getCandList())) {
-        const x = String(raw || '').trim();
-        if (!x) continue;
-        const simp = convertChinese(x, false) || x;
-        if (!/[一-鿿]/.test(simp)) continue;   // 不是中文片名 → 站方認不出
-        if (_cands.includes(simp)) continue;
-        _cands.push(simp);
-      }
-      // ★ 裸片名 = 候選裡「剝出系列本體名後」的那個（長度短、沒有副標題）
-      //   ★ 排序：先試**最短**的（裸片名通常最短 → 覆蓋率最高）
-      const _bareList = [];
-      if (_dedicated.length) {
-        // ★★★ v164.1：**專屬清單**路徑 → 候選本身**就是**裸片名 ★★★
-        //   → 直接用（已經過 _isStrippedSeriesNameSameWork 閘門）。
-        //   ★ 絕對不要再跑一次 _deriveSeriesBareName：
-        //     會把「哪吒之魔童降世」這種**完整名**再剝一次 → 得到「哪吒」
-        //     → 而「哪吒」係指**另一部作品**（1983/1986）→ 倒退。
-        for (const c of _cands) {
-          if (_bareList.includes(c)) continue;
-          _bareList.push(c);
-        }
-      } else {
-        // ★ fallback（cache 路徑，沒有專屬清單）→ 從候選推導
-        for (const c of _cands) {
-          const bare = _deriveSeriesBareName(c);
-          if (!bare) continue;
-          // ★ 續集安全：裸片名必須仍指向同一部作品
-          let sameWork = false;
-          try { sameWork = _isStrippedSeriesNameSameWork(c, bare); } catch { sameWork = false; }
-          if (!sameWork) continue;
-          if (_bareList.includes(bare)) continue;
-          _bareList.push(bare);
-        }
-      }
-      // ★ 短的優先（站方索引裸片名 → 覆蓋率最高）
-      _bareList.sort((a, b) => a.length - b.length);
-      for (const bare of _bareList) {
-        // ★ 不與已送出的查詢詞重複
-        if (bare === _usedAlias || bare === _usedNow || bare === _orig || bare === _alt) continue;
-        return bare;
-      }
-      return '';
-    };
-    const _bareSeriesQuery = _computeBareSeriesQuery();
-
     // ★★ 把次順位別名加入「等價目標名」★★
     //
     // 比對時 isSmartSeriesMatch 會對 _altBaseNames 裡的每個名字取**較高**的
@@ -24793,14 +24695,6 @@ async function performBatchSearch(params) {
         ? targetInfo._altBaseNames : [];
       if (!_altNames.includes(_altAliasQuery)) {
         targetInfo._altBaseNames = [..._altNames, _altAliasQuery];
-      }
-    }
-    // ★ v164：系列本體名也要算「等價目標名」→ 站方若用裸片名命名就認得出來
-    if (_bareSeriesQuery) {
-      const _bareNames = Array.isArray(targetInfo._altBaseNames)
-        ? targetInfo._altBaseNames : [];
-      if (!_bareNames.includes(_bareSeriesQuery)) {
-        targetInfo._altBaseNames = [..._bareNames, _bareSeriesQuery];
       }
     }
 
@@ -24839,8 +24733,6 @@ async function performBatchSearch(params) {
     const _wave2Tasks = [];
     // ★ 第 2 波的次順位別名（別名確定後才有值）→ 供後續 log 使用
     let _altQ2Log = '';
-    // ★ v164：第 2 波的「系列本體名」（別名確定後才有值）→ 供後續 log 使用
-    let _bareQ2Log = '';
 
     // ★ TMDb 別名擴充的 promise（上游非阻塞啟動）。
     //   → 這裡在**組完第 1 波後**才 await → 第 1 波已發出、與 TMDb 重疊。
@@ -24963,10 +24855,6 @@ async function performBatchSearch(params) {
         if (!targetInfo._aliasOwnCandidates && Array.isArray(_aliasData.aliasOwnCandidates)) {
           targetInfo._aliasOwnCandidates = [..._aliasData.aliasOwnCandidates];
         }
-        // ★★★ v164：**系列本體名**（裸片名）→ 只作額外並行查詢詞
-        if (!targetInfo._bareSeriesCandidates && Array.isArray(_aliasData.bareSeriesCandidates)) {
-          targetInfo._bareSeriesCandidates = [..._aliasData.bareSeriesCandidates];
-        }
         if (!targetInfo._altBaseNames && Array.isArray(_aliasData.altBaseNames)) {
           targetInfo._altBaseNames = [..._aliasData.altBaseNames];
         }
@@ -25000,17 +24888,6 @@ async function performBatchSearch(params) {
           ? targetInfo._altBaseNames : [];
         if (!_altNames2.includes(_altQ2)) {
           targetInfo._altBaseNames = [..._altNames2, _altQ2];
-        }
-      }
-      // ★★★ v164：此刻別名已知 → **重算「系列本體名」查詢詞** ★★★
-      //   （必須在別名確定後重算 → 因為要排除與主別名/次順位別名重複者）
-      const _bareQ2 = _computeBareSeriesQuery();
-      _bareQ2Log = _bareQ2;
-      if (_bareQ2) {
-        const _bareNames2 = Array.isArray(targetInfo._altBaseNames)
-          ? targetInfo._altBaseNames : [];
-        if (!_bareNames2.includes(_bareQ2)) {
-          targetInfo._altBaseNames = [..._bareNames2, _bareQ2];
         }
       }
       for (const site of resourceSites) {
@@ -25065,37 +24942,6 @@ async function performBatchSearch(params) {
             }
           });
         }
-        // ★★★ v164：**系列本體名**（裸片名）補搜 ★★★
-        //
-        // ★ 為什麼要**另外**送一個查詢詞？
-        //   次順位別名每站只送**一個**（「_computeAltAliasQuery」取第一個裸片名型候選）
-        //   → 覆蓋率最高的裸片名常常被排序蓋掉 → 漏掉站方最大宗的那批結果。
-        //   實測《大話西遊》：「大话西游」站方 6 筆，但從未送出。
-        //
-        // ★ 零倒退保證：
-        //   - 純加法（取聯集）→ 只可能多結果。
-        //   - 與主別名/次順位別名同一輪（wave 2）並行發出 → 不增加關鍵路徑延遲。
-        //   - 查詢詞已排除與主別名/次順位別名/原始詞重複者 → 不重複請求。
-        //   - 比對仍由 isSmartSeriesMatch 把關（同系列其他作品會被擋）。
-        if (_bareQ2) {
-          _wave2Tasks.push(async () => {
-            const __t0 = Date.now();
-            try {
-              const response = await fetchWithSmartRetryDedup(
-                site.value,
-                { params: { ac: "detail", wd: _bareQ2 } },
-                0,
-                site.title
-              );
-              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'bare', query: _bareQ2, ms: Date.now() - __t0, count: response?.list?.length || 0 });
-              if (!response?.list) return null;
-              return { site, list: response.list, kind: 'bare' };
-            } catch (e) {
-              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'bare', query: _bareQ2, ms: Date.now() - __t0, error: String(e?.message || e) });
-              return null;
-            }
-          });
-        }
       }
       _phasePerfPush('alias.wait.done', { ms: Date.now() - __aliasWaitT0 });
       return true;
@@ -25133,17 +24979,14 @@ async function performBatchSearch(params) {
       : await _wave2Runner;
     _phasePerfPush('search.waves.done', { ms: Date.now() - __searchT0, count: _allSearches.length });
 
-    // 拆分：主搜尋結果 → _macSearches；原始詞 / 次順位別名 / 系列本體名結果 → 併進去
+    // 拆分：主搜尋結果 → _macSearches；原始詞 / 次順位別名結果 → 併進去
     const _macSearches = [];
     const _addedOrig = [];
     const _addedAlt = [];
-    // ★ v164：系列本體名（裸片名）的結果 → 與次順位別名同樣處理（取聯集）
-    const _addedBare = [];
     for (const s of _allSearches) {
       if (!s) continue;
       if (s.kind === 'orig') _addedOrig.push(s);
       else if (s.kind === 'alt') _addedAlt.push(s);
-      else if (s.kind === 'bare') _addedBare.push(s);
       else _macSearches.push(s);
     }
 
@@ -25225,35 +25068,6 @@ async function performBatchSearch(params) {
         _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
       } catch (e) {
         console.warn('[TMDB-diag] 次順位別名補搜失敗:', e?.message || e);
-      }
-    }
-
-    // ★★★ v164：**系列本體名**（裸片名）結果**合併** ★★★
-    //
-    // ★ 與次順位別名**完全相同**的處理（取聯集、去重鍵 vod_id ?? vod_name）：
-    //   「系列本體名」已加進 _altBaseNames → 比對時視為等價目標名
-    //   → 站方用裸片名命名的那批資源會被正確認出來。
-    // ★ 純加法 → 不會少任何結果。
-    if (_addedBare.length) {
-      try {
-        console.log(`[TMDB-diag] 並行補搜系列本體名 "${_bareQ2Log}"（${_addedBare.length} 站有回應）`);
-        for (const s of _addedBare) {
-          const _exist = _macSearches.find(x => x && x.site === s.site);
-          if (_exist) {
-            const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
-            for (const it of (s.list || [])) {
-              const _k = it?.vod_id ?? it?.vod_name;
-              if (_k == null || _seen.has(_k)) continue;
-              _seen.add(_k);
-              _exist.list.push(it);
-            }
-          } else {
-            _macSearches.push(s);
-          }
-        }
-        _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
-      } catch (e) {
-        console.warn('[TMDB-diag] 系列本體名補搜失敗:', e?.message || e);
       }
     }
     // ★★ 跨站合併的候選池（填入上方宣告的 _pooledItems）★★
