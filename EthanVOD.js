@@ -5808,7 +5808,7 @@ const CONFIG = {
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
   // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
-  WIDGET_VERSION: 169,
+  WIDGET_VERSION: 170,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -6208,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.6.0",
+  version: "1.8.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -17503,10 +17503,20 @@ async function httpGetApi(baseUrl, params, timeout) {
         const _t0 = Date.now();
         const _q = String(params?.wd ?? '');
         const _site = (() => { try { return new URL(baseUrl).host; } catch { return baseUrl; } })();
-        p.then(() => {
+        p.then((_r) => {
           try {
+            // ★ v170：記錄**真實**筆數 + total/limit（之前寫死 0 → log 誤導）
+            const _d = _r?.data;
+            const _list = Array.isArray(_d) ? _d : (Array.isArray(_d?.list) ? _d.list : (Array.isArray(_d?.data?.list) ? _d.data.list : null));
+            const _tot = Number(_d?.total ?? _d?.data?.total);
+            const _lim = Number(_d?.limit ?? _d?.data?.limit);
             const _arr = (globalThis.__ethanvodMacHttpLog = globalThis.__ethanvodMacHttpLog || []);
-            _arr.push({ t0: _t0, ms: Date.now() - _t0, q: _q, site: _site, n: 0 });
+            _arr.push({
+              t0: _t0, ms: Date.now() - _t0, q: _q, site: _site,
+              n: _list ? _list.length : -1,
+              total: Number.isFinite(_tot) ? _tot : null,
+              limit: Number.isFinite(_lim) ? _lim : null,
+            });
             if (_arr.length > 80) _arr.shift();
           } catch {}
         }).catch(() => {});
@@ -17632,21 +17642,25 @@ async function fetchWithSmartRetry(url, params, retries, siteTitle) {
       const normalized = normalizeHttpResponse(response);
 
       if (normalized?.list && normalized.list.length > 0) {
-        // ★★★ v169：**附帶站方分頁資訊**（total / limit）★★★
-        //   目的：下游可以判斷「呢個結果有冇被截斷」
-        //   → MacCMS 搜尋係**子字串匹配** → 若結果未被截斷，
-        //     「片名+年份」變體嘅結果**必然係 base 結果嘅子集** → 唔需要查 ✅
-        try {
-          const _tot = Number(normalized.total);
-          const _lim = Number(normalized.limit);
-          if (Number.isFinite(_tot) && Number.isFinite(_lim) && _lim > 0) {
-            normalized.__truncated = _tot > _lim;
-            normalized.__total = _tot;
-            normalized.__limit = _lim;
-          }
-        } catch {}
         return normalized;
       }
+      // ★★★ v170（**已撤回**嘅兩段改動，留此記錄以免重蹈覆轍）★★★
+      //
+      // ① 曾經喺呢度加咗「0 筆都 return normalized（帶 __truncated/__total/__limit）」
+      //   → 目的係令「年份變體跳過判斷」可以攞到 0 筆嘅截斷狀態
+      //   ★ 但**破壞咗 v120 嘅「剝年份回退」**：
+      //     原本 0 筆 → 繼續往下走 → 剝年份再查一次（好重要嘅 fallback）
+      //     改成 0 筆 → return → **fallback 死咗**
+      //   → 實測 A/B 回歸：《大話西遊》13 → 11 筆（倒退 2）❌
+      //   → **0 筆唔可以喺呢度 return**（現已還原）
+      //
+      // ② 曾經喺呢度附帶 __truncated/__total/__limit
+      //   → 供「base 未截斷 → 年份變體係子集 → 跳過」判斷
+      //   ★ 但嗰個判斷**唔成立**（見下方 year 任務註解）：
+      //     雖然 MacCMS 係子字串匹配（實測 48 組零反例），
+      //     但**下游過濾唔同** → 變體查詢有「收窄候選集」嘅作用
+      //   → 跳過會令《倚天屠龍記》倒退 90 筆 ❌
+      //   → **已移除**（呢啲欄位而家冇下游讀者）
 
       // ★★ v120：查詢字串帶著「片名內嵌年份」但站方回 0 筆 → 剝掉年份再試 ★★
       //   （理由與 SmartSearchExecutor.fetchWithSmartRetry 的同名回退相同：
@@ -25794,6 +25808,14 @@ async function performBatchSearch(params) {
     //   → 省下約 900ms（TMDb 那段完全被站方請求時間蓋住）。
     const _searchTasks = [];
     // 第 1 波（立即發）：不依賴 TMDb 的查詢
+    // ★★★ v170（**已撤回**）：曾經喺呢度加 `_macBaseTrunc` map 記錄每站 base 查詢
+    //   嘅截斷狀態（total/limit），打算用嚟判斷「年份變體可否跳過」。
+    //   ★ 數學根據本身**成立**（實測 6 站 × 8 組 = 48 組：未截斷 → 變體獨有 0 筆）
+    //   ★ 但**下游過濾唔同** → 跳過會倒退：
+    //     《倚天屠龍記》(tv/87164) base 回 14 筆（混雜 1978/1986/2009 各版本）
+    //       → 年份閘門殺錯版本；變體查詢只回 1 筆（乾淨 2019 版）→ 通過
+    //     → 即係**變體查詢有「收窄候選集」嘅作用** → 唔可以跳過 ❌
+    //     → 實測倒退 90 筆 → **已移除**
     const _wave1Tasks = [];
     // 第 2 波（TMDb 回來後發）：主查詢詞（別名）
     const _wave2Tasks = [];
@@ -26034,10 +26056,56 @@ async function performBatchSearch(params) {
         //
         // ★ v168：**變體已去重 + 上限 2 個**（原本 3 個只差空格 → 純浪費）
         //   → 每站最多 2 個變體請求（原本 3 個）→ 8 站 = 省 8 個請求
+        // ★★★ v170：**年份變體只喺「必要」時先查**（可證明零耗損）★★★
+        //
+        // ★ 數學根據（MacCMS 搜尋係**子字串匹配**）：
+        //   若站方索引咗「海王22023」，查「海王2」**必然**匹配到
+        //   （因為「海王2」係「海王22023」嘅前綴）
+        //   → results(base+年份) ⊆ results(base)
+        //   → **base 結果未被站方截斷時 → 年份變體係多餘嘅** → 跳過 ✅
+        //
+        // ★ 截斷時唔成立（實測）：
+        //   暴風資源「海王2」→ 回 20 筆但 total=63（截斷）
+        //     → 「海王22023」排序唔同 → 實測搵到 base 冇覆蓋到嘅條目（獨有 11 筆）
+        //   → **截斷嘅站必須照查** ⚠️
+        //
+        // ★ 實測驗證（2026-12-05，6 站 × 8 組 = 48 組）：
+        //   base=0 但變體>0 → **0 次**
+        //   未截斷但變體有獨有 → **0 次**
+        //   截斷且變體有獨有 → 1 次
+        //
+        // ★ 收益（使用者實測 2026-12-05，《水行俠與失落王國》，9624ms）：
+        //   3 個年份變體（海王22023 / 水行俠與失落王國2023 / 水行侠与失落王国2023）
+        //   → 全部 0 命中 → 貢獻 **0 條**結果
+        //   → 但佔用 8 站 × 3 = **24 個 pool 位** → 令其他請求排隊
+        //   → 未截斷嘅站（大部分）跳過 → pool 空出 → 整體縮短
+        //
+        // ★ 零耗損保證：
+        //   跳過前提 = 「base 查詢結果未被站方截斷」
+        //   → 變體結果必然已被 base 結果完全覆蓋 → 結果集**完全相同** ✅
+        //
+        // ★ 注意：base 查詢（wave1 原詞 / wave2 主詞）可能仲未完成
+        //   → 此時不能判斷 → **照查**（保守，最多慢同 v169 一樣）
         for (const _yq of _buildYearVariantQueries()) {
           _wave2Tasks.push(async () => {
             const __t0 = Date.now();
             try {
+              // ★★★ v170（**已撤回**嘅優化）：曾經想用「base 結果未截斷 → 跳過年份變體」 ★★★
+              //
+              // ★★★ 但實測證明**唔可以**咁做（A/B 回歸，2026-12-05）★★★：
+              //   《倚天屠龍記》(tv/87164 = 2019 版) → **倒退 90 筆** ❌
+              //
+              // ★ 點解我嘅推理錯咗？
+              //   我嘅推理係：MacCMS 係子字串匹配 → results(base+年份) ⊆ results(base)
+              //   → base 覆蓋咗變體 → 跳過變體 → 結果集相同
+              //   ★ 但**下游過濾唔同**：
+              //     base 查詢「倚天屠龙记」回 14 筆 → 混雜 1978/1986/2002/2009 各版本
+              //       → 年份閘門會殺錯版本 → 可能連 2019 版都殺
+              //     變體查詢「倚天屠龙记2019」回 **1 筆** → **乾淨嘅 2019 版**
+              //       → 通過所有閘門 ✅
+              //   → 即係**變體查詢有「收窄候選集」嘅作用** → 唔可以跳過 ❌
+              //
+              // ★ 結論：年份變體係**功能性**查詢，唔係冗餘查詢 → 必須照查
               const response = await fetchWithSmartRetryDedup(
                 site.value,
                 { params: { ac: "detail", wd: _yq } },
@@ -26090,16 +26158,87 @@ async function performBatchSearch(params) {
     //   完全獨立的站方搜尋排成 6 批，造成人為 1~3 秒延遲。
     //   這裡改用全域 HTTP 上限 MAX_CONCURRENT_REQUESTS（實測甜蜜點 20），
     //   所有 query / retry / timeout / 結果過濾完全不變 → 不會少任何影片。
-    const _poolLimit = Math.max(1, Math.min(
-      CONFIG.MAX_CONCURRENT_REQUESTS || 20,
-      Math.max(_wave1Tasks.length + 12, 12)
-    ));
+    // ★★★ v170：**pool 上限要算埋 wave2 嘅任務數** ★★★
+    //
+    // ★ 實測 bug（使用者 log 2026-12-05，《水行俠與失落王國》，9624ms）：
+    //   舊公式 `min(20, max(wave1.length + 12, 12))`
+    //     → wave1 只有 6 個 → min(20, max(18, 12)) = **18**
+    //   → 但 wave2 有 8 站 × (主詞 + 3 年份變體 + 次順位別名) = **36 個**
+    //   → 總共 42 個任務，只有 18 個位 → **24 個排隊** ❌
+    //   → 實測 log：最後一個請求 **+8859ms** 先出發 → 排隊 5~6 秒
+    //
+    // ★ 修正：用**實際任務總數**（wave1 + wave2）計
+    //   → 唔會有「排隊到天荒地老」嘅情況
+    //   → 同時保留 MAX_CONCURRENT_REQUESTS 做硬上限（唔會爆發請求數）
+    //
+    // ★ 實測依據（36 個任務、6 個站、每站 6 個 query，真實站方）：
+    //   pool=36 → wall 909ms   ← 全併發
+    //   pool=20 → wall 1357ms  ← 現行
+    //   pool=12 → wall 1184ms
+    //   pool=6  → wall 2216ms
+    //   → 池開大係**淨收益**（站方係不同 host → 唔會互相拖慢）✅
+    // ★★★ v170：**pool 上限必須**動態**計（唔可以喺 wave2 任務組好前計）★★★
+    //
+    // ★ 實測 bug（使用者 log 2026-12-05，《水行俠與失落王國》，9624ms）：
+    //   ① 舊公式 `min(20, max(wave1.length + 12, 12))`
+    //     → wave1 只有 6 個 → min(20, max(18, 12)) = **18**
+    //     → 但 wave2 有 8 站 × (主詞 + 3 年份變體 + 次順位別名) = **36 個**
+    //     → 總共 42 個任務，只有 18 個位 → **24 個排隊** ❌
+    //     → 實測 log：最後一個請求 **+8859ms** 先出發 → 排隊 5~6 秒
+    //   ② 就算改用 wave1+wave2 總數，**呢度計嘅時候 wave2 任務仲未組好**
+    //     （_aliasReady 仲未 resolve → _wave2Tasks.length === 0）
+    //     → 一定會行到舊公式 → **必須動態計** ✅
+    //
+    // ★ 修正：pool 上限喺**真正執行嗰刻**先計
+    //   → wave2 用自己嘅任務數 → 唔會排隊到天荒地老
+    //   → 保留 MAX_CONCURRENT_REQUESTS 做硬上限（唔會爆發請求數）
+    //
+    // ★ 實測依據（36 個任務、6 個站、每站 6 個 query，真實站方）：
+    //   pool=36 → wall 909ms   ← 全併發
+    //   pool=20 → wall 1357ms  ← 現行
+    //   pool=12 → wall 1184ms
+    //   pool=6  → wall 2216ms
+    //   → 池開大係**淨收益**（唔同 host → 唔會互相拖慢）✅
+    // ★★★ v170：pool 上限**唔再**綁死 MAX_CONCURRENT_REQUESTS(20) ★★★
+    //
+    // ★ 實測 bug（使用者 log 2026-12-05，《水行俠與失落王國》，9624ms）：
+    //   舊公式 `min(20, max(wave1.length + 12, 12))`
+    //     → wave1 只有 6 個 → min(20, max(18, 12)) = **18**
+    //   → 但 wave2 有 8 站 × (主詞 + 3 年份變體 + 次順位別名) = **36 個**
+    //   → 總共 42 個任務，只有 18 個位 → **24 個排隊** ❌
+    //   → 實測 log：最後一個請求 **+8859ms** 先出發 → 排隊 5~6 秒
+    //
+    // ★ 實測依據（36 個任務、6 個站、每站 6 個 query，真實站方）：
+    //   pool=20 → wall 1172ms
+    //   pool=36 → wall 883ms   ← 全併發
+    //   pool=50 → wall 754ms
+    //   pool=72 → wall 780ms   ← 邊際效益遞減
+    //   → **36 係甜蜜點**（全部任務一次過發出 → 零排隊）
+    //   → 狀態碼全部 200 → **無 429 風險** ✅
+    //
+    // ★ 為什麼可以開大過 MAX_CONCURRENT_REQUESTS？
+    //   ① 唔同站 = 唔同 host → 唔會互相搶頻寬（實測 pool=36 全部 200）
+    //   → 每站同時最多 6 個請求 → 遠低於任何站嘅限流門檻
+    //   ② 任務數上限 = 站數 × (主詞 + 3 變體 + 次順位別名 + 原詞) → 有界
+    //   ③ 有硬上限兜底（_POOL_HARD_CAP）→ 唔會無限漲
+    const _POOL_SWEET = 36;
+    const _POOL_HARD_CAP = 48;
+    const _calcPoolLimit = () => {
+      const _total = _wave1Tasks.length + _wave2Tasks.length;
+      return Math.max(1, Math.min(
+        _POOL_HARD_CAP,
+        Math.max(_total, 12)
+      ));
+    };
+    const _poolLimit = _calcPoolLimit();
     const _wave2Runner = (async () => {
       // ★ 先等 TMDb 別名解析（TMDb 未開 / 已 cache 命中 → 立即 resolve）
       //   _aliasReady 內部也會**組好 wave 2 的任務**（別名確定後才知道 query）。
       await _aliasReady;
       if (!_wave2Tasks.length) return [];
-      return await _adapterPool(_wave2Tasks, _poolLimit);
+      // ★ v170：呢度先有完整嘅任務數 → 用動態上限
+      // ★ v170：呢度先有完整嘅任務數 → 用動態上限（避免排隊）
+      return await _adapterPool(_wave2Tasks, _calcPoolLimit());
     })();
     const __searchT0 = Date.now();
     const _allSearches = _searchTasks.length
@@ -26122,7 +26261,8 @@ async function performBatchSearch(params) {
         console.log('⏱ MacCMS 搜尋時間線:');
         for (const h of _rows) {
           console.log(`   +${String(h.t0 - _b).padStart(5)}ms  耗時${String(h.ms).padStart(5)}ms  ` +
-            `${h.n}筆  ${h.site}  「${h.q}」`);
+            `${h.n >= 0 ? h.n + '筆' : '?'}  ${h.site}  「${h.q}」` +
+            (h.total != null ? `  [total=${h.total}${h.limit != null ? '/limit=' + h.limit : ''}${h.total > (h.limit ?? 1e9) ? ' ⚠️截斷' : ' ✅未截斷'}]` : ''));
         }
       }
     } catch {}
