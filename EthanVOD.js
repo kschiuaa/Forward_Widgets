@@ -5808,7 +5808,7 @@ const CONFIG = {
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
   // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
-  WIDGET_VERSION: 168,
+  WIDGET_VERSION: 169,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -6208,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.5.0",
+  version: "1.6.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -16295,6 +16295,11 @@ function _adapterBreakerOk(siteId) {
  * opts.cacheTtl：>0 時把回應存進極短 TTL 快取（見 _ADAPTER_DETAIL_CACHE）。
  * 只給「確定是 idempotent 且非短效憑證」的端點用，例如 /detail。
  */
+// ★★★ v169（診斷）：adapter HTTP 請求逐條記錄 ★★★
+//   目的：令「邊個 host 慢」「慢喺排隊定係站方回應慢」一眼睇到
+//   （v168 之前只能靠總時間推測 → 一直搵唔到真正瓶頸）
+const _ADAPTER_HTTP_LOG = [];
+
 async function _adapterGet(site, endpoint, query, opts = {}) {
   const qs = Object.keys(query).map(k => `${k}=${query[k]}`).join('&');
   const url = site.base + endpoint + (qs ? '?' + qs : '');
@@ -16375,11 +16380,28 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
       : Math.min(_fullTimeout, CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500);
     let _timer = null;
     const _timeoutP = _timerPromise(_timeoutMs, null);
+    const _tHttp = Date.now();
     const _resp = await Promise.race([
       Promise.resolve(fetcher(url, headers)).catch(() => null),
       _timeoutP,
     ]);
     _timerClear(_timer);
+    // ★★★ v169（診斷）：逐個 HTTP 請求計時 + 記錄開始時間 ★★★
+    //   令「邊個 host 慢」「慢喺開始定係回應」一眼睇到
+    try {
+      const _u = new URL(url);
+      const _now = Date.now();
+      const _start = (_ADAPTER_HTTP_LOG.find(x => x.id === _u.pathname) || {}).t0;
+      _ADAPTER_HTTP_LOG.push({
+        id: _u.pathname + (_u.search || ''),
+        host: _u.host,
+        t0: _now,
+        ms: Date.now() - _tHttp,
+        ok: _resp != null,
+        timeoutMs: _timeoutMs,
+      });
+      if (_ADAPTER_HTTP_LOG.length > 60) _ADAPTER_HTTP_LOG.shift();
+    } catch {}
 
     // 統一處理三種回傳：字串 / {data:物件} / {data:字串}
     let payload = _resp;
@@ -17090,6 +17112,10 @@ async function _adapterPool(tasks, limit = 4) {
  */
 async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode, targetAirDate = null) {
   const t0 = Date.now();
+  // ★★★ v169（診斷）：分段計時 —— 令「邊段慢」一眼睇到 ★★★
+  //   _diagT = { search, match, detail, total }
+  //   目標：分清係「搜尋慢」「比對慢」定「detail 慢」
+  const _diagT = { search: 0, match: 0, detail: 0 };
   let items;
   // ★ 跨季共用：同 keyword 同站只打一次 search（loadDetail S1~S6 同字）。
   //   只快取「原始搜尋結果」，下游 standard 比對每季各自重跑，輸出逐字相同。
@@ -17099,8 +17125,10 @@ async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode
     items = _cachedSearch;
   } else {
   try {
+    const _tS = Date.now();
     items = (site.search || _adapterDefaultSearch)(site, searchQuery);
     items = await items;
+    _diagT.search = Date.now() - _tS;
   } catch (e) {
     console.warn(`[adapter:${site.id}] search 失敗: ${e?.message || e}`);
     return [];
@@ -17113,6 +17141,7 @@ async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode
   // 第一階段：純 CPU 的名稱比對，不碰網路。這一步決定「哪些候選值得
   // 抓 detail」，先做完才知道併發要開多大，而不是對全部結果發請求。
   const matched = [];
+  const _tM = Date.now();
   for (const item of items) {
     if (!item?.vod_name) continue;
     // 命中判斷仍走既有 isSmartSeriesMatch —— adapter 不另立一套比對邏輯，
@@ -17122,9 +17151,11 @@ async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode
     if (!matchResult.match || matchResult.confidence < 0.6) continue;
     matched.push(item);
   }
+  _diagT.match = Date.now() - _tM;
   if (matched.length === 0) return [];
 
   // 第二階段：併發抓詳情頁。併發度刻意壓在 4 —— 實測全開（12 筆同時）
+  const _tD = Date.now();
   const settled = await _adapterPool(
     matched.map(item => async () => {
       let playUrl = '';
@@ -17161,10 +17192,12 @@ async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode
     CONFIG.ADAPTERS?.DETAIL_CONCURRENCY ?? 4,
   );
 
+  _diagT.detail = Date.now() - _tD;
   const out = settled.filter(Boolean);
 
   if (CONFIG.ADAPTERS?.DEBUG) {
-    console.log(`[adapter:${site.id}] "${searchQuery}" → ${out.length}/${items.length} 筆, ${Date.now() - t0}ms`);
+    console.log(`[adapter:${site.id}] "${searchQuery}" → ${out.length}/${items.length} 筆, ${Date.now() - t0}ms` +
+      ` [診斷: 搜尋${_diagT.search}ms 比對${_diagT.match}ms detail${_diagT.detail}ms matched=${matched.length}]`);
   }
   return out;
 }
@@ -17465,6 +17498,19 @@ async function httpGetApi(baseUrl, params, timeout) {
         headers: { 'User-Agent': API_USER_AGENT },
         timeout: effective
       });
+      // ★★★ v169（診斷）：記錄 MacCMS 搜尋請求嘅開始時間 / 耗時 ★★★
+      try {
+        const _t0 = Date.now();
+        const _q = String(params?.wd ?? '');
+        const _site = (() => { try { return new URL(baseUrl).host; } catch { return baseUrl; } })();
+        p.then(() => {
+          try {
+            const _arr = (globalThis.__ethanvodMacHttpLog = globalThis.__ethanvodMacHttpLog || []);
+            _arr.push({ t0: _t0, ms: Date.now() - _t0, q: _q, site: _site, n: 0 });
+            if (_arr.length > 80) _arr.shift();
+          } catch {}
+        }).catch(() => {});
+      } catch {}
       _MAC_SEARCH_INFLIGHT.set(key, p);
       try {
         const resp = await p;
@@ -17586,6 +17632,19 @@ async function fetchWithSmartRetry(url, params, retries, siteTitle) {
       const normalized = normalizeHttpResponse(response);
 
       if (normalized?.list && normalized.list.length > 0) {
+        // ★★★ v169：**附帶站方分頁資訊**（total / limit）★★★
+        //   目的：下游可以判斷「呢個結果有冇被截斷」
+        //   → MacCMS 搜尋係**子字串匹配** → 若結果未被截斷，
+        //     「片名+年份」變體嘅結果**必然係 base 結果嘅子集** → 唔需要查 ✅
+        try {
+          const _tot = Number(normalized.total);
+          const _lim = Number(normalized.limit);
+          if (Number.isFinite(_tot) && Number.isFinite(_lim) && _lim > 0) {
+            normalized.__truncated = _tot > _lim;
+            normalized.__total = _tot;
+            normalized.__limit = _lim;
+          }
+        } catch {}
         return normalized;
       }
 
@@ -26050,6 +26109,23 @@ async function performBatchSearch(params) {
         ]).then(arrs => [...arrs[0], ...arrs[1]])
       : await _wave2Runner;
     _phasePerfPush('search.waves.done', { ms: Date.now() - __searchT0, count: _allSearches.length });
+    // ★★★ v169（診斷）：MacCMS 搜尋請求時間線 ★★★
+    //
+    // 目的：睇出
+    //   1. 每個搜尋請求嘅**開始時間**（→ 睇並發排隊）
+    //   2. 每個請求嘅**耗時**（→ 睇邊個站慢）
+    //   3. 請求之間嘅**空隙**（→ 睇係咪被 _poolLimit 卡住）
+    try {
+      const _rows = (globalThis.__ethanvodMacHttpLog || []).slice();
+      if (_rows.length) {
+        const _b = _rows[0].t0;
+        console.log('⏱ MacCMS 搜尋時間線:');
+        for (const h of _rows) {
+          console.log(`   +${String(h.t0 - _b).padStart(5)}ms  耗時${String(h.ms).padStart(5)}ms  ` +
+            `${h.n}筆  ${h.site}  「${h.q}」`);
+        }
+      }
+    } catch {}
 
     // 拆分：主搜尋結果 → _macSearches；原始詞 / 次順位別名結果 → 併進去
     const _macSearches = [];
@@ -27065,6 +27141,28 @@ async function performBatchSearch(params) {
     }
     
     console.log(`📊 批量搜索完成: ${Date.now() - startTime}ms, 结果: ${allResults.length}`);
+    // ★★★ v169（診斷）：adapter HTTP 時間線摘要 ★★★
+    //
+    // 目的：一眼睇到
+    //   1. 每個 adapter HTTP 請求嘅**開始時間**（→ 睇排隊）
+    //   2. 每個請求嘅**回應耗時**（→ 睇站方慢）
+    //   3. 慢嘅請求有冇撞到逾時（timeoutMs）
+    //   4. 總結：排隊時間 vs 站方回應時間
+    try {
+      if (_ADAPTER_HTTP_LOG.length) {
+        const _base = _ADAPTER_HTTP_LOG[0].t0;
+        console.log('⏱ adapter HTTP 時間線:');
+        for (const h of _ADAPTER_HTTP_LOG) {
+          console.log(`   +${String(h.t0 - _base).padStart(5)}ms  耗時${String(h.ms).padStart(5)}ms  ` +
+            `${h.ok ? '✅' : '❌'}  逾時${h.timeoutMs}ms  ${h.host}${h.id.slice(0, 60)}`);
+        }
+        const _slow = _ADAPTER_HTTP_LOG.filter(h => h.ms >= 800);
+        if (_slow.length) {
+          console.log(`   ⚠️ 慢請求 (≥800ms): ${_slow.length}/${_ADAPTER_HTTP_LOG.length} 個` +
+            ` → 合計 ${_slow.reduce((s, h) => s + h.ms, 0)}ms`);
+        }
+      }
+    } catch {}
 
     // ★★★ 分流寫 cache 移到 performBatchSearch 尾端 ★★★
     //
