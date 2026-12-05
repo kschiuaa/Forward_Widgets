@@ -5808,8 +5808,7 @@ const CONFIG = {
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
   // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
-  WIDGET_VERSION: 173,
-  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
+  WIDGET_VERSION: 174,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
   // 從 12000 縮到 9000：搭配 REQUEST_TIMEOUT 4000 + RETRY_ATTEMPTS 1，
@@ -6237,7 +6236,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.1.0",
+  version: "2.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -26560,6 +26559,26 @@ function _v171DeriveVariantList(baseList, variant) {
               //   → 併入該站清單後，效果與真實查詢一致 → **零倒退** ✅
               const _yvBase = _yearVariantBaseQuery(_yq);
               let _yvBaseEntry = null;
+              // ★★★★ v174（已撤回）：曾經試過「變體查詢同 base 查詢並行」 ★★★★
+              //
+              // 動機（使用者真實 log 2026-12-06，v172 實測）：
+              //   +4165ms 耗時 2113ms  cj.lziapi.com 「海王22023」
+              //   +4203ms 耗時 2178ms  cj.lziapi.com 「水行侠与失落王国2023」
+              //   +4297ms 耗時 2065ms  bfzyapi.com   「海王22023」
+              //   +5172ms 耗時 2029ms  bfzyapi.com   「水行侠与失落王国2023」
+              //   → 4 個變體查詢遲到 +4165ms 之後先出發 → 拖到 +7201ms 先完
+              //
+              // ★ 根因（**唔係** per-host 排隊！實測同一 host 7 個並發查詢
+              //   全部喺 1136ms 內完成 → 站方**唔會**序列化）：
+              //   順序 = ① await base 查詢（1 個 RTT）→ ② await 變體查詢（1 個 RTT）
+              //   → **兩個 RTT 串行** → 變體任務慢一倍
+              //
+              // ★ 撤回原因（A/B 實測）：
+              //   · base 通常**已經喺 dedup / cache 度**（wave2 主詞任務先發）
+              //     → 並行化**冇實際收益**（base 唔使等 → 兩者其實已並行）
+              //   · base 未 cache 時會**多發請求**（實測 +4~12 個）❌
+              //   · 淨效果：請求變多、複雜度上升，總時間冇明顯改善
+              //   → 保留原本「先 base 後變體」嘅簡單順序 ✅
               if (_yvBase) {
                 _yvBaseEntry = await _v171ResolveBaseQuery(site, _yvBase);
                 if (_yvBaseEntry) {
