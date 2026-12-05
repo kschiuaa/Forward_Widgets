@@ -5808,7 +5808,7 @@ const CONFIG = {
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
   // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
-  WIDGET_VERSION: 172,
+  WIDGET_VERSION: 173,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -5888,14 +5888,43 @@ const CONFIG = {
     //   → 冷啟動 wall time 實測 5709ms（鬼滅之刃）→ 超過 4~5 秒目標。
     //
     // ★ 用法：**只有當該站「從未成功回應過」時**先用呢個短逾時。
-    //   · 從未成功 → 畀佢 8 秒都係 0 筆 → 縮到 2500ms **唔會減少結果**
+    //   · 從未成功 → 先用短逾時探一���
     //   · 成功過（健康站）→ 一律用足 REQUEST_TIMEOUT（8000ms）
     //     → 慢但正常嘅站**完全不受影響**（零耗損）
     //
-    // ★ 2500ms 點解唔用更短？
-    //   站方最慢嘅正常請求實測 1475ms（m.jiabaide.cn 詳情頁）
-    //   → 2500ms 蓋得住健康但慢嘅請求 → 唔會誤殺。
+    // ★★★★ v173（修正）：**短逾時之後要重試一次足額逾時** ★★★★
+    //
+    // 舊前提係錯嘅（原註解寫「站方最慢嘅正常請求實測 1475ms」），
+    // 但 2026-12-05 實測證實：
+    //   · jpyy 搜尋 API（searchByWordPageable）最慢單跳 **5273ms**
+    //   · 同一個端點正常時只係 **91~128ms**（站方快取命中）
+    //   → 延遲係**極度不穩定**，可以由 100ms 跳到 5000ms+
+    //
+    // 症狀（使用者真實 log 2026-12-06，22456ms 結果只有 8 條）：
+    //   [adapter:jpyy] 逾時或失敗（2500ms）: /api/mw-movie/anonymous/video/searchByWordPageable
+    //   [adapter:jpyy] 逾時或失敗（2500ms）: /api/mw-movie/anonymous/video/searchByWordPageable
+    //   → **兩個查詢都被 2500ms 砍掉** → 金牌影視整站消失（9 條 → 8 條）
+    //   → 站方其實只係「慢咗少少」，唔係掛咗
+    //
+    // ★ 點解要重試而唔係直接用 8000ms？
+    //   直接用 8000ms → 站真係掛咗時要等 8 秒（v156 想解決嘅問題返嚟）
+    //   → 所以：**短逾時探測 → 若果係「逾時」就再畀一次足額逾時**
+    //   · 站真係掛咗（TCP 掛起）→ 短逾時 2500ms 就知 → 唔重試 → 快走 ✅
+    //   · 站健康但慢（5000ms）→ 短逾時砍咗 → 重試用 8000ms → **拎到結果** ✅
+    //   → 兩種情況都對 ✅
+    //
+    // ★ 零耗損：
+    //   重試只會喺「第一次已經失敗」時發生 → 第一次失敗 = 0 筆
+    //   → 重試成功 = 補返本來會漏咗嘅結果（純增益）
+    //   → 重試都失敗 = 同原本一樣 0 筆（只係多等一次）
+    //   ★ 唯一代價：站真係掛咗時，多等一次 8000ms
+    //     → 由 per-site 7000ms 上限兜住（見 adapter 併發段）→ 唔會失控
     PROBE_TIMEOUT: 2500,
+    // ★ v173：短逾時探測失敗後，畀一次「足額逾時」嘅重試。
+    //   0 = 唔重試（舊行為）。>0 = 用呢個 ms 做重試嘅逾時。
+    //   設為 0 → 保持 v156 嘅純探測語意
+    //   設為 REQUEST_TIMEOUT → 慢站有機會被救返（推薦）
+    PROBE_RETRY_TIMEOUT: 8000,
     //
     // 解析服務 jx.wuzhoupai.com 才拿得到。實測延遲極不穩定：
     //   139~614ms（站方快取命中）、1563ms、**10168ms**（未快取的 token）。
@@ -6208,7 +6237,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.0.0",
+  version: "2.1.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -16254,6 +16283,24 @@ const _ADAPTER_BREAKER = new Map();   // siteId -> { fails, openUntil, lastFail 
 const _ADAPTER_BREAKER_FAILS = 3;      // 連續失敗幾多次先熔斷
 const _ADAPTER_BREAKER_COOLDOWN = 60000; // 熔斷後冷卻 60 秒再試
 
+/**
+ * ★★★ v173.1：**整批剩餘預算**（用嚟約束 adapter 重試） ★★★
+ *
+ * 背景（實測 2026-12-06）：死站重試令整批慢 8000ms。
+ *   adapter task 喺 requestTasks 入面 → `Promise.allSettled(requestTasks)`
+ *   會等齊佢 → 就算其他站早就完成，整批都要等重試完先返回。
+ *
+ * ★ 用途：重試之前問「整批仲有幾多時間？」
+ *   · 剩餘夠 → 重試（慢但健康嘅站值得等）
+ *   · 剩餘唔夠 → 唔重試，快走（保住整體速度）
+ *
+ * ★ 用法：
+ *   _ADAPTER_BATCH_BUDGET.set(() => deadlineMs);   // 批次開始時設
+ *   _ADAPTER_BATCH_BUDGET.delete();                // 批次結束時清
+ *   · 冇設定 → Infinity（唔受限制，保持舊行為）
+ */
+const _ADAPTER_BATCH_BUDGET = { _get: null };
+
 function _adapterBreakerCheck(siteId) {
   try {
     const b = _ADAPTER_BREAKER.get(siteId);
@@ -16375,17 +16422,97 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
     const _siteProven = _ADAPTER_BREAKER.get(site.id);
     const _siteHasSucceeded = !!(_siteProven && _siteProven.ok);
     const _fullTimeout = opts.timeout || CONFIG.ADAPTERS?.REQUEST_TIMEOUT || 8000;
-    const _timeoutMs = _siteHasSucceeded
-      ? _fullTimeout
-      : Math.min(_fullTimeout, CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500);
-    let _timer = null;
-    const _timeoutP = _timerPromise(_timeoutMs, null);
-    const _tHttp = Date.now();
-    const _resp = await Promise.race([
-      Promise.resolve(fetcher(url, headers)).catch(() => null),
-      _timeoutP,
-    ]);
-    _timerClear(_timer);
+    const _probeTimeout = Math.min(_fullTimeout, CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500);
+    const _timeoutMs = _siteHasSucceeded ? _fullTimeout : _probeTimeout;
+
+    // ★★★ v173：**單次請求（含逾時）** ★★★
+    //   抽成局部函式 → 探測失敗可以**用足額逾時重試一次**
+    //   （見下方 _probeRetry 邏輯）
+    const _doFetch = async (timeoutMs) => {
+      let timer = null;
+      const timeoutP = _timerPromise(timeoutMs, null);
+      const tHttp = Date.now();
+      const resp = await Promise.race([
+        Promise.resolve(fetcher(url, headers)).catch(() => null),
+        timeoutP,
+      ]);
+      _timerClear(timer);
+      return { resp, ms: Date.now() - tHttp, timeoutMs };
+    };
+
+    let _resp = null;
+    let _tHttp = Date.now();
+    let _usedTimeoutMs = _timeoutMs;
+    {
+      const _r = await _doFetch(_timeoutMs);
+      _resp = _r.resp; _tHttp = _r.ms; _usedTimeoutMs = _r.timeoutMs;
+    }
+
+    // ★★★★ v173：**探測逾時 → 用足額逾時重試一次** ★★★★
+    //
+    // 背景（使用者真實 log 2026-12-06，22456ms / 8 條結果）：
+    //   [adapter:jpyy] 逾時或失敗（2500ms）: .../searchByWordPageable  ×2
+    //   → 金牌影視**整站消失**（9 條 → 8 條）
+    //
+    // 點解要重試？
+    //   v156 嘅前提係「站方最慢嘅正常請求 = 1475ms」→ 2500ms 夠晒。
+    //   ★ 2026-12-05 實測推翻咗呢個前提：
+    //     jpyy 搜尋 API 最慢單跳 **5273ms**，正常時只係 91~128ms
+    //     → 延遲極度不穩定 → 2500ms 會**誤殺慢但健康**嘅站
+    //
+    // ★ 點解唔直接用 8000ms？
+    //   站真係掛咗（TCP 掛起）時要等 8 秒 → v156 想解決嘅問題返嚟。
+    //   → 所以用「兩段式」：
+    //     · 第一次用短逾時（2500ms）探 → 站掛咗就快走 ✅
+    //     · 第一次**逾時**（唔係連線錯誤）→ 用足額逾時（8000ms）重試
+    //       → 慢但健康嘅站被救返 ✅
+    //
+    // ★ 零耗損：
+    //   重試只喺「第一次已經失敗」時發生 → 第一次失敗 = 0 筆
+    //   → 重試成功 = 補返本來會漏咗嘅結果（純增益）
+    //   → 重試都失敗 = 同原本一樣 0 筆
+    //   ★ 唯一代價：站真係掛咗時多等一次
+    //     → 由 per-site 7000ms 上限兜住 → 唔會失控
+    //
+    // ★ 只喺「短逾時層」先重試：
+    //   已經 proven 嘅站本身就係用足 8000ms → 唔使再重試。
+    //
+    // ★★★★ v173.1：**重試要受「整批剩餘預算」約束** ★★★★
+    //
+    // 問題（實測 2026-12-06）：死站重試會令**整批**慢 8000ms。
+    //   · adapter task 喺 requestTasks 入面 → `Promise.allSettled(requestTasks)`
+    //     會**等齊**佢 → 死站重試 = 整批多等 8000ms（即使其他站早就完成）
+    //   · 實測 A/B：candidate 11532ms vs baseline 3578ms（+7954ms）
+    //   ★ 呢個就係「更加緩慢」嘅真正原因 —— 唔係 jpyy 慢，係我哋自己等緊
+    //
+    // 修法：重試前先問「整批仲有幾多時間？」
+    //   → 剩餘預算夠（≥ 重試預算）→ 先重試（慢但健康嘅站值得等）
+    //   → 剩餘預算唔夠 → **唔重試**，快走（保住整體速度）
+    //   → 死站喺「整批仲有時間」時會重試一次 → 但既然整批有得等，
+    //     呢 8000ms 本来都係喺并行期間發生 → 對總時間影響有限 ✅
+    //
+    // ★ 零耗損：
+    //   · 慢但健康嘅站：重試救返 → 補回本來會漏咗嘅結果（純增益）
+    //   · 死站：至多多等一次，但有預算約束 → 唔會拖垮整批
+    if (_resp == null && !_siteHasSucceeded && _usedTimeoutMs < _fullTimeout) {
+      const _retryMs = CONFIG.ADAPTERS?.PROBE_RETRY_TIMEOUT || 0;
+      if (_retryMs > 0) {
+        // ★ v173.1：查整批剩餘預算
+        const _budgetFn = _ADAPTER_BATCH_BUDGET._get;
+        const _budget = (typeof _budgetFn === 'function') ? _budgetFn() : null;
+        const _remain = (typeof _budget === 'number') ? (_budget - Date.now()) : Infinity;
+        const _need = Math.min(_retryMs, _fullTimeout);
+        if (_remain >= _need) {
+          const _r2 = await _doFetch(_need);
+          if (_r2.resp != null) {
+            _resp = _r2.resp; _tHttp = _r2.ms; _usedTimeoutMs = _r2.timeoutMs;
+          }
+        } else if (CONFIG.ADAPTERS?.DEBUG) {
+          console.warn(`[adapter:${site.id}] 剩餘預算 ${Math.max(0, Math.round(_remain))}ms < 重試需要 ${_need}ms → 唔重試（保住整體速度）`);
+        }
+      }
+    }
+
     // ★★★ v169（診斷）：逐個 HTTP 請求計時 + 記錄開始時間 ★★★
     //   令「邊個 host 慢」「慢喺開始定係回應」一眼睇到
     try {
@@ -16396,9 +16523,9 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
         id: _u.pathname + (_u.search || ''),
         host: _u.host,
         t0: _now,
-        ms: Date.now() - _tHttp,
+        ms: _tHttp,
         ok: _resp != null,
-        timeoutMs: _timeoutMs,
+        timeoutMs: _usedTimeoutMs,
       });
       if (_ADAPTER_HTTP_LOG.length > 60) _ADAPTER_HTTP_LOG.shift();
     } catch {}
@@ -16409,7 +16536,7 @@ async function _adapterGet(site, endpoint, query, opts = {}) {
       // ★★ v156：連唔上 / 逾時 → 記一次失敗（可能觸發熔斷） ★★
       _adapterBreakerFail(site.id);
       if (CONFIG.ADAPTERS?.DEBUG) {
-        console.warn(`[adapter:${site.id}] 逾時或失敗（${_timeoutMs}ms）: ${endpoint}`);
+        console.warn(`[adapter:${site.id}] 逾時或失敗（${_usedTimeoutMs}ms）: ${endpoint}`);
       }
       return null;
     }
@@ -18832,7 +18959,14 @@ class SmartSearchExecutor {
         //   ★ 為什麼仍然是有限值：
         //   串流模式不能無限等 —— 沒有硬上限的話，一個壞站會讓
         //   complete 事件永遠不發。使用者會看到「載入中」卡住。
-        const hard = 7000;
+        // ★★★ v173：**硬上限要容得下「探測 + 重試」** ★★★
+      //   舊值 7000ms 喺「只有一次請求」前提下訂立。
+      //   v173 加重試之後，慢但健康嘅站需要 2500（探測）+ 8000（重試）
+      //   → 7000ms 會喺重試未完成前剪斷 → 白白重試 → 仍然得 0 筆。
+      //   新值 = 2500 + 8000 + 2000 = 12500ms（超時時仍回傳已完成嘅站）。
+      const hard = (CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500)
+        + (CONFIG.ADAPTERS?.PROBE_RETRY_TIMEOUT || 0)
+        + 2000;
         adapterResults = await Promise.race([
           this._adapterPromise,
           // ★ v93：超時時回傳**已完成的站**（adapterSettled），不是 []。
@@ -18869,6 +19003,16 @@ class SmartSearchExecutor {
     // 到點就帶著已完成的結果收尾。
     const deadline = Date.now() + CONFIG.SEARCH_DEADLINE;
     this.deadline = deadline;
+
+    // ★★★ v173.1：**設定整批剩餘預算**（約束 adapter 重試） ★★★
+    //   串流模式嘅 adapter 分支同樣要受預算約束 ——
+    //   否則死站重試會令串流模式多等 8000ms。
+    //   · 預算 = deadline + 緩衝
+    //   · 重試喺「整批仲有時間」時先進行 ✅
+    try {
+      _ADAPTER_BATCH_BUDGET._get = () => deadline + 2000;
+    } catch {}
+
     // 執行器會隨各站完成即回推結果，因此逾時時仍能取回已完成的部分，
     // 而不必因為等待整組而全部丟棄。
     const drain = () => this.smartDeduplicate(this.collected.slice());
@@ -18955,7 +19099,21 @@ class SmartSearchExecutor {
       // 慢場景下會把 wall time 拖到接近 SEARCH_DEADLINE，現在 4.5s 配合
       // 早收鏈能讓前端更快拿到結果。功能一致：逾時只是丟掉這輪 adapter
       // 結果，MacCMS 結果完全不受影響。
-      const hard = 4500;
+      // ★★★ v173：**硬上限要容得下「探測 + 重試」** ★★★
+      //
+      // 舊值 4500ms 係喺「adapter 鏈好快」嘅前提下訂嘅。
+      // v173 加咗重試之後，慢但健康嘅站需要：
+      //   探測 2500ms（失敗）→ 重試最多 8000ms
+      //   → 4500ms 會喺重試**未完成前**剪斷 → 白白重試 → 仍然得 0 筆
+      //
+      // ★ 新值 = 探測 + 重試 + 緩衝 = 2500 + 8000 + 2000 = 12500ms
+      //   · 健康站：鏈本身 ~2s → 實際 wall time 唔變（4500 從來冇觸發過）
+      //   · 慢站：有多一次機會拎到結果 ✅
+      //   · 死站：最差 12500ms（呢個係「冇結果」嘅情況）
+      //     → ★ MacCMS 結果完全唔受影響（呢個 hard 只切 adapter 分支）✅
+      const hard = (CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500)
+        + (CONFIG.ADAPTERS?.PROBE_RETRY_TIMEOUT || 0)
+        + 2000;
       adapterResults = await Promise.race([
         this._adapterPromise,
         _timerPromise(hard, []),
@@ -24763,6 +24921,17 @@ async function performBatchSearch(params) {
   const startTime = Date.now();
   _phasePerfPush('batch.start', { seriesName, season, episode, type });
 
+  // ★★★ v173.1：**設定整批剩餘預算**（約束 adapter 重試） ★★★
+  //   背景（實測 2026-12-06）：死站重試令整批慢 8000ms（11532ms vs 3578ms）。
+  //   · adapter task 喺 requestTasks 入面 → Promise.allSettled 會等齊佢
+  //   → 重試之前要問「整批仲有幾多時間？」→ 唔夠就唔重試（保住速度）
+  //   · 預算用 SEARCH_DEADLINE（9000ms）做基準 + 緩衝
+  //   ★ 設咗之後，重試只會喺「整批仲有時間」時發生
+  //     → 慢但健康嘅站值得等；死站唔會拖垮整批 ✅
+  try {
+    _ADAPTER_BATCH_BUDGET._get = () => startTime + (CONFIG.SEARCH_DEADLINE || 9000) + 2000;
+  } catch {}
+
   // ★ v111：跨片隔離日期對照表（見 _resetGlobalDateEpRegistry 註解）。
   //   以片名為 key → 同片多季共用，不同片才清。
   try { _resetGlobalDateEpRegistry(seriesName); } catch {}
@@ -25549,8 +25718,27 @@ async function performBatchSearch(params) {
             try {
               const r = await Promise.race([
                 perSite(site),
-                // 單站上限 7000ms（與串流模式的 hard 一致）。
-                _timerPromise(7000, []),
+                // ★★★ v173：**單站上限要容得下「探測 + 重試」** ★★★
+                //
+                // 舊值 7000ms 係喺「只有一次請求」嘅前提下訂嘅。
+                // v173 加咗「短逾時探測 → 足額逾時重試」之後：
+                //   2500（探測）+ 8000（重試）= 10500ms
+                //   → 7000ms 上限會喺重試**未完成前**剪斷 → 白白重試 →
+                //     慢但健康嘅站仍然得 0 筆（= v173 修嘅病冇修好）
+                //
+                // ★ 新值 = 探測預算 + 重試預算（2500 + 8000 = 10500）+ 緩衝
+                //   → 實際用 PROBE + PROBE_RETRY + 2000ms 緩衝 = 12500ms
+                //   · 慢但健康嘅站：探測 2500 + 重試 ~5000 = 7500ms ✅ 有結果
+                //   · 死站：探測 2500 + 重試 8000 = 10500ms（喺上限內走完）✅
+                //   ★ 死站嘅代價由 7000ms 升到 10500ms
+                //     → 但呢個係「整站冇結果」嘅情況，本來都冇嘢好輸
+                //     → 而其他站係**並行**跑 → 唔會拖慢整批 ✅
+                _timerPromise(
+                  (CONFIG.ADAPTERS?.PROBE_TIMEOUT || 2500)
+                  + (CONFIG.ADAPTERS?.PROBE_RETRY_TIMEOUT || 0)
+                  + 2000,
+                  []
+                ),
               ]);
               _sitePerfPush({ site: site.title, id: site.value, phase: 'adapter', kind: 'adapter', ms: Date.now() - __t0, count: r?.length || 0 });
               if (r && r.length) {
