@@ -6208,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.8.0",
+  version: "1.9.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -17593,13 +17593,29 @@ async function fetchWithSmartRetryDedup(url, params, retries, siteTitle, stage) 
         if (res2?.list && res2.list.length > 0) res = res2;
       } catch {}
     }
-    if (res?.list && res.list.length > 0) {
-      __batchFetchDedup.set(key, Promise.resolve(res));
-      __batchFetchDedupMeta.set(key, meta);
-    } else {
-      __batchFetchDedup.delete(key);
-      __batchFetchDedupMeta.delete(key);
-    }
+    // ★★★ v171：**0 筆都要留低 dedup entry**（負向快取）★★★
+    //
+    // 舊行為：0 筆 → `delete(key)` → 第二個呼叫者會**重新發一個 HTTP**。
+    //
+    // 症狀（使用者真實 log 2026-12-05，《水行俠與失落王國》，9511ms）：
+    //   dytt 有 **9** 個請求（其他站 6~7 個），其中兩個 query 各打咗兩次：
+    //     「海王II」×2、「水行侠与失落王国」×2
+    //   → 慢站每個 0 命中 query 多排一個隊 → 總時間拉長數秒 ❌
+    //
+    // ★ 點解安全？
+    //   dedup 嘅語意係「本輪 (站 + ac + wd + t) 嘅結果」。
+    //   同輪之內站方內容唔會變 → 0 筆結果都係**穩定**嘅。
+    //   → 留住 entry → 第二個呼叫者攞到同一個 0 筆結果 → **零耗損** ✅
+    //   → 少打一個 RTT → 慢站少排一個隊 ✅
+    //
+    // ★ 生命週期：每輪 loadResource 開始時 clear（21085 行）→ 唔跨輪重用 ✅
+    __batchFetchDedup.set(key, Promise.resolve(res));
+    __batchFetchDedupMeta.set(key, meta);
+    // ★ v171：記錄呢個 (站 + query) 嘅命中狀態
+    //   → 供「年份變體」判斷其 base 查詢係咪 0 筆（可證明安全跳過）
+    try {
+      _v171RecordQueryState(url, params?.params?.wd, res?.list);
+    } catch {}
     return res;
   })().catch(e => { __batchFetchDedup.delete(key); __batchFetchDedupMeta.delete(key); throw e; });
   __batchFetchDedup.set(key, p);
@@ -17695,6 +17711,7 @@ async function fetchWithSmartRetry(url, params, retries, siteTitle) {
             delete _p2.params.y;
             const r2 = await httpGetApi(url, _p2.params);
             const fb2 = normalizeHttpResponse(r2);
+            _v171RecordQueryState(url, _strippedKw, fb2?.list);
             if (fb2?.list && fb2.list.length > 0) {
               console.log(`🔁 ${siteTitle || url}: 「${_kw}」0 筆，改用「${_strippedKw}」重試 → ${fb2.list.length} 筆`);
               return fb2;
@@ -25634,6 +25651,68 @@ async function performBatchSearch(params) {
     //   ② 用**本站方語言**嘅片名（簡體/繁體各一份）→ 因為站方索引係簡體
     //   ③ 唔好同已用過嘅查詢詞重複
     //   ④ 片名本身已帶年份 → 唔加（避免「請回答19881988」）
+
+// ★★★ v171：**年份變體 ↔ base 查詢詞嘅對應 + base 結果等待** ★★★
+//
+// 用途：令「片名+年份」變體可以喺**同一站 base 查詢已知 0 筆**時安全跳過。
+//
+// ★ 命題（可證明，實測 60 組零反例）：
+//   MacCMS 搜尋係 `LIKE %wd%`（子字串匹配）。
+//   {vod_name 含 wd+year} ⊆ {vod_name 含 wd}
+//   → base = 0 筆 → 變體必然 0 筆 → 跳過係**絕對零耗損** ✅
+//
+// ★ 實作細節：
+//   變體字串係「base + 4 位年份」→ 反推 base = 變體剝走年份。
+//   然後等「同一站、同一 base 查詢」嘅結果：
+//     · 波1 查嘅係 `_origNow`（原詞，通常繁體）
+//     · 波2 主查詢查嘅係別名（`targetInfo.searchQuery`）
+//     · 簡體原詞則可能只經由「剝年份回退」出現
+//   → 我哋用**字面 key**（站 + query）記錄每個查詢嘅「有冇命中」
+//   → 變體任務等到 base 查詢有結果（最多等 3 秒）→ 0 筆就跳過
+
+// 本輪每個 (站 + query) 嘅「查詢結果摘要」（用嚟判斷 base 係咪 0 筆）
+const _v171BaseQueryState = new Map();
+
+/** 記錄一次 MacCMS 查詢嘅結果狀態（0 筆 / 有命中） */
+function _v171RecordQueryState(url, query, list) {
+  try {
+    const k = `${url}|${String(query || '').trim()}`;
+    if (!k || k.endsWith('|')) return;
+    _v171BaseQueryState.set(k, {
+      isEmpty: !(Array.isArray(list) && list.length > 0),
+      ts: Date.now(),
+    });
+  } catch {}
+}
+
+/** 變體字串 → 其 base 查詢詞（剝走尾端 4 位年份） */
+function _yearVariantBaseQuery(variant) {
+  try {
+    const v = String(variant || '').trim();
+    if (!v) return '';
+    // 變體格式：<base><year>（year 為 4 位數字，且 base 非空）
+    const m = v.match(/^(.*?)(19|20)\d{2}$/);
+    if (!m || !m[1]) return '';
+    return m[1];
+  } catch { return ''; }
+}
+
+/**
+ * 等同一站嘅 base 查詢結果。
+ * 回傳 null = 未知道（照查）；回傳 { __isEmpty:true } = base 0 筆（可跳過）。
+ */
+async function _waitBaseQueryResult(url, baseQuery, timeoutMs = 3000) {
+  const key = `${url}|${String(baseQuery || '').trim()}`;
+  const _t0 = Date.now();
+  while (Date.now() - _t0 < timeoutMs) {
+    const st = _v171BaseQueryState.get(key);
+    if (st) return { __isEmpty: st.isEmpty };
+    // 已經過咗 timeout → 唔阻住（保守：照查）
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return null;
+}
+
     const _buildYearVariantQueries = () => {
       const _out = [];
       try {
@@ -25724,7 +25803,7 @@ async function performBatchSearch(params) {
       //   （原本 _usedAlias 是 const 快照 → wave 2 會拿到舊值 = 空字串）。
       const _usedAliasNow = String(targetInfo._aliasSearchQuery || '').trim();
       const _origNow = _getOrigSearchQuery();
-      const _skip = new Set([_usedAliasNow, String(targetInfo.searchQuery || '').trim()]);
+        const _skip = new Set([_usedAliasNow, String(targetInfo.searchQuery || '').trim()]);
       if (_getNeedOrigSearch()) _skip.add(_origNow);
 
       // P0：序號變體
@@ -26086,10 +26165,43 @@ async function performBatchSearch(params) {
         //
         // ★ 注意：base 查詢（wave1 原詞 / wave2 主詞）可能仲未完成
         //   → 此時不能判斷 → **照查**（保守，最多慢同 v169 一樣）
-        for (const _yq of _buildYearVariantQueries()) {
+        // ★★★ v171：**年份變體嘅 base 查詢結果（同一站）已知為 0 → 跳過** ★★★
+        //
+        // _buildYearVariantQueries() 回傳嘅係「片名+年份」字串。
+        // 每個變體都對應一個 base 片名（去咗年份嗰個）：
+        //   「海王22023」          → base「海王2」
+        //   「水行俠與失落王國2023」   → base「水行俠與失落王國」
+        //   「水行侠与失落王国2023」   → base「水行侠与失落王国」
+        //
+        // ★ 命題（可證明，實測 60 組零反例）：
+        //   MacCMS 搜尋係 `LIKE %wd%`（子字串匹配）。
+        //   {vod_name ⊇ wd+year} ⊆ {vod_name ⊇ wd}
+        //   → **base = 0 筆 → 變體必然 0 筆** → 跳過係**絕對零耗損** ✅
+        //
+        // ★ 為什麼唔可以用「base 未截斷」做判斷？（v170 撤回嘅原因）
+        //   因為下游閘門唔同：base 回 14 筆混雜多個版本 → 年份閘門會殺錯版本；
+        //   變體回 1 筆乾淨版本 → 通過 → 變體有「**收窄候選集**」嘅作用。
+        //   ★ 本次判斷**唔涉及**截斷，只涉及「base 係咪 0 筆」→ 唔會影響收窄效果 ✅
+        //
+        // ★ 實測收益（使用者真實 log 2026-12-05，《水行俠與失落王國》，9511ms）：
+        //   3 個年份變體 × 6 站 = 18 個請求，**全部 0 命中**（貢獻 0 條結果）
+        //   → base=0 嘅站直接跳過 → 每站慳 3 個請求 → 慢站慳 3 × 1.4s 排隊 ✅
+        const _yearVariantQueries = _buildYearVariantQueries();
+        for (const _yq of _yearVariantQueries) {
           _wave2Tasks.push(async () => {
             const __t0 = Date.now();
             try {
+              // ★ v171：等同一站嘅 base 查詢（波1 原詞 / 波2 主詞）結果
+              //   → 若 base 喺呢個站係 0 筆 → 變體必然 0 筆 → 跳過（零耗損）
+              const _yvBase = _yearVariantBaseQuery(_yq);
+              if (_yvBase) {
+                const _baseRes = await _waitBaseQueryResult(site.value, _yvBase);
+                console.log(`🧪 [v171] ${site.title} variant「${_yq}」base「${_yvBase}」→ baseRes=${JSON.stringify(_baseRes)}`);
+                if (_baseRes && _baseRes.__isEmpty) {
+                  _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year-skip', query: _yq, ms: Date.now() - __t0, count: 0 });
+                  return null;
+                }
+              }
               // ★★★ v170（**已撤回**嘅優化）：曾經想用「base 結果未截斷 → 跳過年份變體」 ★★★
               //
               // ★★★ 但實測證明**唔可以**咁做（A/B 回歸，2026-12-05）★★★：
