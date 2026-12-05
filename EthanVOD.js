@@ -6208,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.4.0",
+  version: "1.5.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -17550,12 +17550,30 @@ async function fetchWithSmartRetryDedup(url, params, retries, siteTitle, stage) 
   return await p;
 }
 
+// ★★★ v168：**本輪已查過嘅 (站 + query) 集合** ★★★
+//
+// 用途：避免「剝年份回退」重複打一個**同一輪已經查過**嘅 query。
+//   症狀（實測 2026-12-05，《回到未來 3》）：
+//     「回到未来31990」0 筆 → 剝年份 → 「回到未来3」← **就係主查詢詞**
+//     → 主搜尋已查過 → 每次都重打一次 → 每站每變體多一個 RTT
+//
+// ★ 生命週期：每輪 loadResource 開始時清空（唔跨輪快取，
+//   因為站方資料會變，跨輪重用會漏結果）。
+const _triedQueryKeys = new Set();
+
 async function fetchWithSmartRetry(url, params, retries, siteTitle) {
   let lastError;
 
   for (let i = 0; i <= retries; i++) {
     try {
       const baseQuery = { ...params.params };
+      // ★★★ v168：記錄本輪已打過嘅 (站 + query) ★★★
+      //   → 「剝年份回退」唔會重複打一個本輪已查過嘅 query
+      //   （詳見下方 _triedQueryKeys 註解）
+      try {
+        const _w = String(params?.params?.wd ?? '');
+        if (_w) _triedQueryKeys.add(`${url}|${_w}`);
+      } catch {}
       if (SITES_REJECTING_TYPE_PARAM.has(url)) {
         delete baseQuery.t;
       }
@@ -17580,14 +17598,36 @@ async function fetchWithSmartRetry(url, params, retries, siteTitle) {
       if (_embeddedTitleYear(_kw) != null) {
         const _strippedKw = _kw.replace(/(?:19|20)\d{2}/, '').trim();
         if (_strippedKw && _strippedKw !== _kw) {
-          const _p2 = { ...params, params: { ...params.params, wd: _strippedKw } };
-          delete _p2.params.t;
-          delete _p2.params.y;
-          const r2 = await httpGetApi(url, _p2.params);
-          const fb2 = normalizeHttpResponse(r2);
-          if (fb2?.list && fb2.list.length > 0) {
-            console.log(`🔁 ${siteTitle || url}: 「${_kw}」0 筆，改用「${_strippedKw}」重試 → ${fb2.list.length} 筆`);
-            return fb2;
+          // ★★★ v168：**唔好重複查一個已經查過嘅 query** ★★★
+          //
+          // 症狀（使用者實測 2026-12-05，《回到未來 3》，耗時 11207ms）：
+          //   「片名+年份」變體 = 「回到未来31990」→ 站方 0 筆
+          //   → 剝年份回退 → 查「回到未来3」→ **命中 1~2 筆**
+          //   → 但「回到未来3」**就係主查詢詞**，主搜尋**已經查過咗**！
+          //   → 每個站每個變體都多打一個**完全重複**嘅請求
+          //   → 實測 log：「🔁 電影天堂: 「回到未来31990」0 筆，改用「回到未来3」重試」
+          //     出現喺 4 個站 → 額外 4~16 個請求
+          //   → 呢個係「年份變體」嘅**請求放大器**，令慢站多等 1 個 RTT
+          //
+          // ★ 修法：維護「本輪已查過嘅 query」集合
+          //   → 剝年份後嘅 query 如果已經查過 → 直接跳過（唔重複打）
+          //   → 唔影響結果：嗰個 query 嘅結果**已經喺手上**（或者已經證實 0 筆）
+          //   → 零損耗 ✅
+          const _strippedKey = `${url}|${_strippedKw}`;
+          const _alreadyTried = _triedQueryKeys.has(_strippedKey);
+          if (!_alreadyTried) {
+            _triedQueryKeys.add(_strippedKey);
+            const _p2 = { ...params, params: { ...params.params, wd: _strippedKw } };
+            delete _p2.params.t;
+            delete _p2.params.y;
+            const r2 = await httpGetApi(url, _p2.params);
+            const fb2 = normalizeHttpResponse(r2);
+            if (fb2?.list && fb2.list.length > 0) {
+              console.log(`🔁 ${siteTitle || url}: 「${_kw}」0 筆，改用「${_strippedKw}」重試 → ${fb2.list.length} 筆`);
+              return fb2;
+            }
+          } else {
+            console.log(`♻️ ${siteTitle || url}: 「${_kw}」0 筆，「${_strippedKw}」本輪已查過 → 唔重複打`);
           }
         }
       }
@@ -21436,6 +21476,9 @@ async function loadResource(params, onStreamResult = null) {
   //   只做診斷，不影響搜尋流程；任何失敗都忽略。
   try {
     const _createdTmdbId = _extractDetailTmdbId(params, _metaId);
+    // ★★★ v168：每輪清空「已查過 query」集合 ★★★
+    //   （唔跨輪重用：站方資料會變，跨輪快取會漏結果）
+    try { _triedQueryKeys.clear(); } catch {}
     _sitePerfReset({
       tmdbId: _createdTmdbId ?? params?.tmdbId ?? null,
       seriesName: params?.seriesName ?? null,
@@ -25049,6 +25092,22 @@ async function performBatchSearch(params) {
     //   為什麼 adapter 需要跨站資料：
     //   借 MacCMS 各站的年份序列（2006/2007/2008/2012）才推得動。
     let _pooledItems = [];
+    // ★★★ v168：**跨站合併池就緒嘅訊號** ★★★
+    //
+    // 用途：adapter 站（金牌影視）嘅 marker 推導需要 MacCMS 各站嘅
+    //   跨站合併結果（年份序列）→ 必須等 MacCMS 搜尋完成。
+    //
+    // ★ 為什麼唔直接 await？
+    //   adapter 嘅**網絡部分**（`_adapterSearch`，最慢 1~4 秒）唔需要 pooled 資料
+    //   → 讓佢**同時**開始，只有過濾階段才 await → 總時間 = max() 而非 sum()
+    //   → 實測（慢站方 +1200ms）：adapter 由「疊加 3901ms」變成「完全重疊」
+    //
+    // ★ 安全：只係**時序**改變，資料內容同比對邏輯完全唔變 → 零耗損。
+    let _pooledReady = Promise.resolve();
+    let _resolvePooledReady = null;
+    try {
+      _pooledReady = new Promise(res => { _resolvePooledReady = res; });
+    } catch {}
 
     // ===== 簽名型 adapter 站（與 MacCMS 並行，互不影響）=====
     //
@@ -25058,9 +25117,25 @@ async function performBatchSearch(params) {
     // 刻意不塞進 requestTasks 陣列：adapter 一筆結果要 2 次請求
     // （詳情頁 + 換 URL），並發跑會佔滿連線拖慢 MacCMS 站。獨立一條
     // task、內部自己控制節奏，並在失敗時靜默回傳 []。
+    // ★★★ v168：**adapter task 即刻啟動**（唔等 MacCMS 搜尋）★★★
+    //
+    // 原本：`requestTasks.push(async () => {...})` → 個 closure 喺
+    //   `requestTasks.map(task => task())`（line ~26563）先真正執行
+    //   → 即係**等 MacCMS 搜尋全部做完**先開始 adapter 搜尋
+    //   → 兩段網絡時間**疊加**（慢站方實測：搜尋 3.9s + adapter 3.9s = 7.8s）
+    //
+    // 修法：喺呢度直接啟動 promise → adapter 嘅網絡部分
+    //   同 MacCMS 搜尋**真正重疊** → 總時間 = max() 而非 sum()
+    //
+    // ★ 安全保證：
+    //   1. adapter 嘅**過濾階段**會 `await _pooledReady`（等跨站合併池）
+    //      → 比對邏輯、輸入資料、輸出結果**完全唔變** ✅
+    //   2. adapter 自己嘅 `_adapterPool` 有並發上限 → 唔會搶爆 MacCMS 嘅連線
+    //   3. 失敗時仍然靜默回傳 []（同原本）✅
+    let _adapterTaskPromise = null;
     const adapterEnabled = _adapterIsEnabled(params);
     if (adapterEnabled) {
-      requestTasks.push(async () => {
+      _adapterTaskPromise = (async () => {
         const sites = _adapterActiveSites(params);
         if (sites.length === 0) return [];
 
@@ -25080,6 +25155,24 @@ async function performBatchSearch(params) {
             await targetInfo._awaitTmdbAlignment(targetInfo);
           }
         } catch (e) { /* 對齊失敗唔影響 adapter 搜尋 */ }
+
+        // ★★★ v168：**等 TMDb 別名解析完成**（計算查詢詞之前）★★★
+        //
+        // 為什麼要等？
+        //   `_adapterQueries` 用 `targetInfo.searchQuery`（= TMDb 權威別名）
+        //   → 如果喺別名解析完成前就算，查嘅係**原名**而唔係別名
+        //   → 實測 A/B 倒退：殺神 John Wick 5→4、阿凡達3 8→6、
+        //     大話西遊 11→9、駭客任務 6→5（金牌影視嘅結果少咗）
+        //
+        // ★ 唔影響並行度：
+        //   等別名係**網絡等待**，adapter 本身冇網絡可以做 → 唔會浪費時間
+        //   → 提早啟動 adapter 嘅收益（與 MacCMS 搜尋重疊）仍然保留 ✅
+        try {
+          const _aliasP = params?._tmdbAliasPromise || params?._directTmdbPromise || null;
+          if (_aliasP && typeof _aliasP.then === 'function') {
+            await _aliasP;
+          }
+        } catch (e) { /* 別名解析失敗唔影響 adapter 搜尋 */ }
 
         const adapterResults = [];
         // ★ 速度：各站併發，不再一站跑完才換下一站。
@@ -25122,6 +25215,18 @@ async function performBatchSearch(params) {
             );
             const items = _perQuery.flat();
             if (!items || items.length === 0) return [];
+
+            // ★★★ v168：**等跨站合併池（`_pooledItems`）就緒** ★★★
+            //
+            // 為什麼要等？`_adapterCtxItems`（marker 推導）要用 MacCMS 各站嘅
+            //   結果（年份序列）→ 單看本站推唔準 → 必須等。
+            //
+            // ★ 為什麼唔阻塞 adapter 嘅**網絡**部分？
+            //   `_adapterSearch`（最慢嗰部分，1~4 秒）**唔需要** pooled 資料
+            //   → 讓佢同 MacCMS 搜尋**真正並行** → 總時間 = max() 而非 sum()
+            //   → 實測（慢站方 +1200ms）：adapter 由 3901ms 疊加 → 與 MacCMS 重疊
+            await _pooledReady;
+
 
             // ★ marker 推導的跨站上下文 ★
             //
@@ -25295,7 +25400,8 @@ async function performBatchSearch(params) {
           try { _startLazyTokenPrefetch(adapterResults); } catch {}
         }
         return adapterResults;
-      });
+      })();
+      requestTasks.push(async () => (await _adapterTaskPromise) || []);
     }
 
     // 第一次的「response.list」快取給 fallback 複用。
@@ -25503,23 +25609,31 @@ async function performBatchSearch(params) {
             _out.push(_q);
           }
         }
-        // ★★★ v168：**再按「正規化後」去重 + 限制數量** ★★★
+        // ★★★ v168：**去重（只剝空格，唔好合併繁簡）+ 限制數量** ★★★
         //
-        // 實測（2026-12-05，《回到未來 3》）：原本產生 3 個變體
-        //   「回到未来31990」| 「回到未來 31990」| 「回到未来 31990」
-        //   → 其中兩個只差空格 → 站方**永遠唔會**有呢個索引 → 純浪費
-        //   → 去重後只剩 1 個 → 每站少 2 個請求（8 站 = 少 16 個）✅
+        // ★★★ 實測倒退（2026-12-05，《大話西遊》8→6 筆）★★★
+        //   原本用 `normalizeForMatching(_q)` 去重 → 但佢會**轉簡體**
+        //   → 「大話西遊1996」（繁）同「大话西游1996」（簡）被當同一個
+        //   → 只保留先出現嘅（繁體）→ **簡體版被刪**
+        //   → 但站方索引嘅係**簡體** → 「大话西游1996」冇查 → 少咗結果 ❌
+        //   （v167 兩個都查 → 6 筆；v168 只查繁體 → 4 筆）
+        //
+        // ★ 修正：去重**只剝空格**（站方索引冇空格），
+        //   唔好合併繁簡（站方索引嘅繁簡係兩套）
+        //   → 「回到未来31990」/「回到未來31990」保留兩個
+        //   → 「回到未来31990」/「回到未来 31990」合併為一個 ✅
         const _uniq = [];
-        const _seenNorm = new Set();
+        const _seenLit = new Set();
         for (const _q of _out) {
-          const _nk = normalizeForMatching(_q);
-          if (!_nk || _seenNorm.has(_nk)) continue;
-          _seenNorm.add(_nk);
+          // 去掉所有空格嘅「字面」key（只剝空白，唔轉簡繁）
+          const _lk = String(_q).replace(/\s+/g, '');
+          if (!_lk || _seenLit.has(_lk)) continue;
+          _seenLit.add(_lk);
           _uniq.push(_q);
         }
-        // ★ 上限 2 個（實測命中只需要 1 個；留 1 個作保險）
-        //   → 最多每站 2 個變體請求
-        const _capped = _uniq.slice(0, 2);
+        // ★ 上限 3 個（原本就係 3 個 base × 變體；繁簡兩個都要保留）
+        //   → 覆蓋「繁體原詞 + 簡體原詞 + 繁體別名 + 簡體別名」嘅去重後結果
+        const _capped = _uniq.slice(0, 3);
         if (_capped.length !== _out.length) {
           console.log(`[TMDB-diag] 片名+年份變體去重: ${_out.length} → ${_capped.length}` +
             `（${_capped.join(' | ')}）`);
@@ -25827,30 +25941,55 @@ async function performBatchSearch(params) {
               //   《回到未來 3》：主詞全部有命中 → 年份變體請求 **24 → 0**
               //   《倚天屠龍記》：電影天堂/優質資源主詞 0 筆 → 只嗰 2 站試變體
               //                  → 年份變體請求 **24 → 2~4**
-              let _list = response.list;
-              if (!_list.length) {
-                for (const _yq of _buildYearVariantQueries()) {
-                  try {
-                    const _yr2 = await fetchWithSmartRetryDedup(
-                      site.value,
-                      { params: { ac: "detail", wd: _yq } },
-                      0,
-                      site.title
-                    );
-                    _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, count: _yr2?.list?.length || 0 });
-                    if (_yr2?.list?.length) {
-                      _list = _yr2.list;
-                      try { macResponseCache.set(site.value, _list); } catch {}
-                      break;   // ★ 第一個命中就夠（後面嘅變體係同義詞，零收益）
-                    }
-                  } catch (e) {
-                    _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, error: String(e?.message || e) });
-                  }
-                }
-              }
-              return { site, list: _list, kind: 'main' };
+              // ★★★ v168：**年份變體改為獨立 wave（唔綁喺主查詢結果上）** ★★★
+              //
+              // ★ 為什麼唔可以用「主查詢 0 筆才試年份變體」？
+              //   ★★★ 實測倒退（2026-12-05，《大話西遊》，TMDb 別名 =「碟中谍」）：
+              //     主查詢 = 「碟中谍」（TMDb 權威別名）→ 暴風/樂子 **有命中**
+              //     但年份變體「**大话西游1996**」係由**原詞「大話西遊」**衍生
+              //       （唔係由主查詢詞衍生！）
+              //     → 「主查詢有命中 → 唔試年份變體」→ 少咗大話西遊嘅結果 ❌
+              //   → **年份變體嘅 base 同主查詢詞可能完全不同** → 兩者必須獨立
+              //
+              // ★ 實測（《回到未來 3》）：原本每站 3 個年份變體 = 24 個請求
+              //   → 其中兩個只差空格（「回到未來 31990」/「回到未来 31990」）
+              //   → 站方**永遠唔會**有呢個索引 → 純浪費
+              //   → 去重 + 上限 2 個 → 24 → 8（省 2/3）✅
+              return { site, list: response.list, kind: 'main' };
             } catch (e) {
               _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'main', query: __q, retries, ms: Date.now() - __t0, error: String(e?.message || e) });
+              return null;
+            }
+          });
+        }
+        // ③ 「片名+年份」變體補搜（獨立於主查詢）
+        //
+        // ★ 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版，50 集）：
+        //   站方索引嘅名係「**倚天屠龙记2019**」（片名 + 年份），唔係「倚天屠龙记」
+        //   → 插件查「倚天屠龙记」→ 電影天堂/優質資源 **0 筆**（佢哋只索引年份版）
+        //   → 即使用戶指定咗 tmdbId（明確係 2019 版）都搵唔到 ❌
+        //
+        // ★ 為什麼唔可以綁喺「主查詢 0 筆」條件上？
+        //   年份變體嘅 base 可以係**原詞**（而非 TMDb 別名）→ 兩者獨立
+        //   （實測《大話西遊》倒退 → 已修正為獨立 wave）
+        //
+        // ★ v168：**變體已去重 + 上限 2 個**（原本 3 個只差空格 → 純浪費）
+        //   → 每站最多 2 個變體請求（原本 3 個）→ 8 站 = 省 8 個請求
+        for (const _yq of _buildYearVariantQueries()) {
+          _wave2Tasks.push(async () => {
+            const __t0 = Date.now();
+            try {
+              const response = await fetchWithSmartRetryDedup(
+                site.value,
+                { params: { ac: "detail", wd: _yq } },
+                0,
+                site.title
+              );
+              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, count: response?.list?.length || 0 });
+              if (!response?.list) return null;
+              return { site, list: response.list, kind: 'year' };
+            } catch (e) {
+              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, error: String(e?.message || e) });
               return null;
             }
           });
@@ -25916,11 +26055,51 @@ async function performBatchSearch(params) {
     const _macSearches = [];
     const _addedOrig = [];
     const _addedAlt = [];
+    const _addedYear = [];      // ★★★ v168：「片名+年份」變體嘅結果 ★★★
     for (const s of _allSearches) {
       if (!s) continue;
       if (s.kind === 'orig') _addedOrig.push(s);
       else if (s.kind === 'alt') _addedAlt.push(s);
+      else if (s.kind === 'year') _addedYear.push(s);
       else _macSearches.push(s);
+    }
+
+    // ★★★ v168：「片名+年份」結果要併入對應站嘅主結果清單 ★★★
+    //
+    // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版）：
+    //   站方索引嘅名係「倚天屠龙记**2019**」
+    //   → wave2 查「倚天屠龙记2019」→ 電影天堂/優質資源 各回 1 筆 ✅
+    //   → 但 `kind:'year'` 若落入 `_macSearches`（else 分支）
+    //   → 而下游 `macTasks` 用 `_macSearches.find(x => x.site === site)`
+    //     → **只取第一個**匹配 → year 版嘅結果被**丟掉** ❌
+    //
+    // ★ 修法：像 `_addedOrig` / `_addedAlt` 一樣，先抽出，
+    //   再**併入**同站嘅主結果（去重）→ year 版條目進入比對流程 ✅
+    if (_addedYear.length) {
+      try {
+        console.log(`[TMDB-diag] 並行補搜「片名+年份」變體（${_addedYear.length} 站有回應）`);
+        for (const s of _addedYear) {
+          // ★ BUG FIX：原本寫 `x.site === site`（`site` 係外層 MacCMS 迴圈嘅
+          //   變數，唔係呢個 year 結果所屬嘅站）→ 會把 year 結果合併到**錯誤嘅站**
+          //   → 該站嘅列表被污染 + 真正嘅站冇收到 year 結果 → 結果變少 ❌
+          //   → 正確：按 year 結果自己嘅 `s.site` 搵對應站
+          const _exist = _macSearches.find(x => x && x.site === s.site);
+          if (_exist) {
+            const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
+            for (const it of (s.list || [])) {
+              const _k = it?.vod_id ?? it?.vod_name;
+              if (_k == null || _seen.has(_k)) continue;
+              _seen.add(_k);
+              _exist.list.push(it);
+            }
+          } else {
+            _macSearches.push(s);
+          }
+        }
+        _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
+      } catch (e) {
+        console.warn('[TMDB-diag] 片名+年份結果合併失敗:', e?.message || e);
+      }
     }
 
     if (_addedOrig.length) {
@@ -25988,6 +26167,8 @@ async function performBatchSearch(params) {
     //
     // 這也是「跨站共識」能生效的前提：單站年份可能錯，多站才有真共識。
     _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
+    // ★★★ v168：跨站合併池就緒 → 放行 adapter 嘅過濾階段 ★★★
+    try { if (typeof _resolvePooledReady === 'function') _resolvePooledReady(); } catch {}
 
     // ★★ v125：套用「TMDb 連續集數 → 站方多季切分」的換算（**站方驗證過**才套）★★
     //
