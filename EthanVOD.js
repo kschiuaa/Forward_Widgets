@@ -5808,7 +5808,7 @@ const CONFIG = {
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
   // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
-  WIDGET_VERSION: 167,
+  WIDGET_VERSION: 168,
   // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
@@ -6208,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.3.0",
+  version: "1.4.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -25485,16 +25485,49 @@ async function performBatchSearch(params) {
           const _simp = convertChinese(_bTrim, false);
           if (_simp && _simp !== _bTrim) _variants.push(_simp);
           for (const _v of _variants) {
-            const _q = `${_v}${_yrStr}`;
+            // ★★★ v168：**年份前嘅空格要剝** ★★★
+            //
+            // 實測（2026-12-05，《回到未來 3》）：
+            //   別名 = 「回到未来3」→ 變體「回到未来31990」✅ 命中
+            //   原詞 = 「回到未來 3」→ 變體「回到未來 31990」❌ **多咗個空格 → 0 筆**
+            //   → 站方索引嘅係「回到未来3」／「回到未来31990」（**冇空格**）
+            //   → 原詞變體（帶空格）**永遠打唔中** → 純浪費每站一個請求
+            //   → 剝空格後：「回到未來 3」→「回到未來3」→ 變體「回到未來31990」
+            //     同「回到未来31990」normalize 之後相同 → **自動去重** ✅
+            const _vClean = String(_v).replace(/\s+/g, '').trim();
+            if (!_vClean) continue;
+            const _q = `${_vClean}${_yrStr}`;
             if (_seenQ.has(_q)) continue;
-            if (!/[\u4e00-\u9fff]/.test(_v)) continue;
+            if (!/[\u4e00-\u9fff]/.test(_vClean)) continue;
             _seenQ.add(_q);
             _out.push(_q);
           }
         }
-        if (_out.length) {
-          console.log(`[TMDB-diag] 片名+年份變體: ${_out.join(' | ')}`);
+        // ★★★ v168：**再按「正規化後」去重 + 限制數量** ★★★
+        //
+        // 實測（2026-12-05，《回到未來 3》）：原本產生 3 個變體
+        //   「回到未来31990」| 「回到未來 31990」| 「回到未来 31990」
+        //   → 其中兩個只差空格 → 站方**永遠唔會**有呢個索引 → 純浪費
+        //   → 去重後只剩 1 個 → 每站少 2 個請求（8 站 = 少 16 個）✅
+        const _uniq = [];
+        const _seenNorm = new Set();
+        for (const _q of _out) {
+          const _nk = normalizeForMatching(_q);
+          if (!_nk || _seenNorm.has(_nk)) continue;
+          _seenNorm.add(_nk);
+          _uniq.push(_q);
         }
+        // ★ 上限 2 個（實測命中只需要 1 個；留 1 個作保險）
+        //   → 最多每站 2 個變體請求
+        const _capped = _uniq.slice(0, 2);
+        if (_capped.length !== _out.length) {
+          console.log(`[TMDB-diag] 片名+年份變體去重: ${_out.length} → ${_capped.length}` +
+            `（${_capped.join(' | ')}）`);
+        }
+        if (_capped.length) {
+          console.log(`[TMDB-diag] 片名+年份變體: ${_capped.join(' | ')}`);
+        }
+        return _capped;
       } catch {}
       return _out;
     };
@@ -25775,7 +25808,47 @@ async function performBatchSearch(params) {
               _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'main', query: __q, retries, ms: Date.now() - __t0, count: response?.list?.length || 0 });
               if (!response?.list) return null;
               try { macResponseCache.set(site.value, response.list); } catch {}
-              return { site, list: response.list, kind: 'main' };
+              // ★★★ v168：**主查詢 0 筆時，先試「片名+年份」變體** ★★★
+              //
+              // 實測（2026-12-05，《回到未來 3》）：原本每站都打 3 個年份變體
+              //   → 8 站 × 3 = **24 個額外請求**，但《回到未來 3》**一個都冇命中**
+              //     （站方索引嘅係「回到未来3」而唔係「回到未来31990」）
+              //   → 慢 ~4s 換嚟 0 收益 ❌
+              //
+              // ★ 點解「主查詢 0 筆」先試就夠？（零耗損證明）
+              //   MacCMS 搜尋係**子字串**匹配：
+              //     若站方索引咗「回到未来31990」，
+              //       主查詢「回到未来3」**一定**匹配到（佢係「回到未来31990」嘅前綴）✅
+              //     → 即係話：**主查詢有命中 = 年份版本已經喺結果入面** → 唔使再查
+              //     → 主查詢 0 筆 = 站方可能只索引「帶年份」嘅名 → 先試年份變體 ✅
+              //   → 任何情況下結果集都係**原本嘅聯集**，只係省咗無用請求 ✅
+              //
+              // ★ 實測效果：
+              //   《回到未來 3》：主詞全部有命中 → 年份變體請求 **24 → 0**
+              //   《倚天屠龍記》：電影天堂/優質資源主詞 0 筆 → 只嗰 2 站試變體
+              //                  → 年份變體請求 **24 → 2~4**
+              let _list = response.list;
+              if (!_list.length) {
+                for (const _yq of _buildYearVariantQueries()) {
+                  try {
+                    const _yr2 = await fetchWithSmartRetryDedup(
+                      site.value,
+                      { params: { ac: "detail", wd: _yq } },
+                      0,
+                      site.title
+                    );
+                    _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, count: _yr2?.list?.length || 0 });
+                    if (_yr2?.list?.length) {
+                      _list = _yr2.list;
+                      try { macResponseCache.set(site.value, _list); } catch {}
+                      break;   // ★ 第一個命中就夠（後面嘅變體係同義詞，零收益）
+                    }
+                  } catch (e) {
+                    _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, error: String(e?.message || e) });
+                  }
+                }
+              }
+              return { site, list: _list, kind: 'main' };
             } catch (e) {
               _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'main', query: __q, retries, ms: Date.now() - __t0, error: String(e?.message || e) });
               return null;
@@ -25798,46 +25871,6 @@ async function performBatchSearch(params) {
               return { site, list: response.list, kind: 'alt' };
             } catch (e) {
               _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'alt', query: _altQ2, ms: Date.now() - __t0, error: String(e?.message || e) });
-              return null;
-            }
-          });
-        }
-        // ★★★ v167：**「片名 + 年份」變體補搜** ★★★
-        //
-        // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版，50 集）：
-        //   站方索引嘅名係「**倚天屠龙记2019**」（片名 + 年份），唔係「倚天屠龙记」
-        //   → 插件查「倚天屠龙记」→ 電影天堂/優質資源 **0 筆**（佢哋只索引年份版）
-        //   → 即使用戶指定咗 tmdbId（明確係 2019 版）都搵唔到 ❌
-        //
-        // ★ 為什麼站方要用「片名+年份」？
-        //   同一部作品有多個年代版本（1978/1986/1994/2001/2003/2009/2019）
-        //   → 站方要用年份去區分 → 片名裡直接帶年份
-        //   → 只查裸片名 → 命中唔到指定年代嘅版本
-        //
-        // ★ 點解 TMDb 年份係可靠嘅來源？
-        //   tmdbId = 87164 → TMDb first_air_date = 2019 → **權威**
-        //   （站方 vod_year 唔可信 —— 「倚天屠龙记」標 1978 但實際係 1986 版）
-        //
-        // ★ 為什麼唔影響其他案例？
-        //   · 只喺 `_tmdbReleaseYear` 已知時先生成（direct-ID 路徑 v167 已一律攞年份）
-        //   · 只喺**年份同片名內嵌年份唔一致**時先生成（避免重複查詢）
-        //   · 純**加法**（多查一個 query）→ 結果只增不減 ✅
-        //   · 多出嘅請求：每站 +1 個 → 只喺「有年份」時發生
-        for (const _yq of _buildYearVariantQueries()) {
-          _wave2Tasks.push(async () => {
-            const __t0 = Date.now();
-            try {
-              const response = await fetchWithSmartRetryDedup(
-                site.value,
-                { params: { ac: "detail", wd: _yq } },
-                0,
-                site.title
-              );
-              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, count: response?.list?.length || 0 });
-              if (!response?.list) return null;
-              return { site, list: response.list, kind: 'year' };
-            } catch (e) {
-              _sitePerfPush({ site: site.title, id: site.value, phase: 'search', kind: 'year', query: _yq, ms: Date.now() - __t0, error: String(e?.message || e) });
               return null;
             }
           });
@@ -25883,82 +25916,13 @@ async function performBatchSearch(params) {
     const _macSearches = [];
     const _addedOrig = [];
     const _addedAlt = [];
-    const _addedYear = [];      // ★★★ v167：「片名+年份」變體嘅結果 ★★★
     for (const s of _allSearches) {
       if (!s) continue;
       if (s.kind === 'orig') _addedOrig.push(s);
       else if (s.kind === 'alt') _addedAlt.push(s);
-      else if (s.kind === 'year') _addedYear.push(s);
       else _macSearches.push(s);
     }
 
-    // ★★★ v167：**「片名+年份」結果要併入對應站嘅主結果清單** ★★★
-    //
-    // 症狀（使用者實測 2026-12-05，《倚天屠龍記》tmdb=87164 = 2019 版）：
-    //   站方索引嘅名係「倚天屠龙记**2019**」
-    //   → wave2 查「倚天屠龙记2019」→ 電影天堂/優質資源 各回 1 筆 ✅
-    //   → 但 `kind:'year'` 落入 `_macSearches`（else 分支）
-    //   → 而下游 `macTasks` 用 `_macSearches.find(x => x.site === site)`
-    //     → **只取第一個**匹配 → year 版嘅結果被**丟掉** ❌
-    //
-    // ★ 修法：像 `_addedOrig` / `_addedAlt` 一樣，先抽出，
-    //   再**併入**同站嘅主結果（去重）→ year 版條目進入比對流程 ✅
-    //
-    // ★ 為什麼唔直接放 _macSearches？
-    //   因為 `find()` 只會返第一個 → 同站嘅第二、第三個查詢結果會被忽略。
-    //   （主搜尋 + year 變體 = 同站兩個 query → 必須合併）
-    if (_addedYear.length) {
-      try {
-        console.log(`[TMDB-diag] 並行補搜「片名+年份」變體（${_addedYear.length} 站有回應）`);
-        for (const s of _addedYear) {
-          const _exist = _macSearches.find(x => x && x.site === s.site);
-          if (_exist) {
-            const _seen = new Set(_exist.list.map(it => it?.vod_id ?? it?.vod_name));
-            for (const it of (s.list || [])) {
-              const _k = it?.vod_id ?? it?.vod_name;
-              if (_k == null || _seen.has(_k)) continue;
-              _seen.add(_k);
-              _exist.list.push(it);
-            }
-          } else {
-            _macSearches.push(s);
-          }
-        }
-        _pooledItems = _macSearches.flatMap(x => (Array.isArray(x?.list) ? x.list : []));
-      } catch (e) {
-        console.warn('[TMDB-diag] 片名+年份結果合併失敗:', e?.message || e);
-      }
-    }
-
-    // ★★ v124：原始查詢詞**並行**搜尋 ★★
-    //
-    // 為什麼要並行搜（而不是只靠 fallback 逐一試）：
-    //   實測（2026-11-28）：查「海賊王」(HK, One Piece)
-    //     → TMDB 的 CN 名 = 「航海王」→ 別名被採用 → 站方搜「航海王」
-    //     → 站方**沒有**這個片名（站方存的是「海賊王」100 筆）
-    //     → 別名查詢回 7 筆（樂高/特別篇）→ **非 0** → fallback 不觸發
-    //     → 原本能搜到的 100 筆被別名**取代**掉了 → 使用者只拿到 7 筆垃圾
-    //
-    // ★ 關鍵：別名與原始查詢詞是**互補**的，不是取代關係。
-    //   原始繁體詞 → 命中「海賊王」（站方用繁體索引該片）
-    //   別名簡體詞   → 命中「海王2：失落的王国」（站方用簡體索引該片）
-    //   → **兩者都要搜，取聯集** → 使用者永遠拿到最全的結果。
-    //
-    // ★★ v125.3（修正）：**不因 MacCMS cache 命中就跳過** ★★
-    //
-    // 問題（實測 2026-11-29）：查「咒術迴戰」（繁體中介 + 別名開）
-    //   → 第一次：cache miss → 別名查詢 + 原始詞補搜 → 100 筆（2 站）
-    //   → 第二次：cache hit（key 用別名「咒术回战」）→ 跳過原始詞補搜
-    //     → 只有「咒术回战」有結果的站 → 76 筆（1 站）→ **整站消失**
-    //   → 使用者切到下一集再回來，資源就少了 24 筆。
-    //
-    // ★ 為什麼 cache hit 也必須補搜：
-    //   MacCMS cache 是**站方查詢結果**的快取，而「哪些站用繁體索引、
-    //   哪些站用簡體索引」是站方的**靜態屬性**，不該隨 cache 命中而改變。
-    //   跳過補搜 = 把「站點覆蓋」綁在 cache 命中與否上 → 結果不穩定。
-    //
-    // ★ 成本：原始詞補搜與主搜尋**同一輪並行**發出（v125.4 起），
-    //   不增加關鍵路徑延遲。且只在「原始詞 ≠ 別名」時才做。
     if (_addedOrig.length) {
       try {
         console.log(`[TMDB-diag] 並行補搜原始查詢詞 "${_getOrigSearchQuery()}"（${_addedOrig.length} 站有回應）`);
