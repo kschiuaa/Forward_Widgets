@@ -6208,7 +6208,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "1.2.0",
+  version: "1.3.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -9105,19 +9105,68 @@ function isSmartSeriesMatch(targetInfo, candidateInfo, matchStrictness = 'standa
           }
         }
         if (_stationYear != null && Math.abs(_stationYear - _tYr) >= 2 && _items) {
-          // ★ 搵同站嘅「同片名 + 內嵌年份 == TMDb 年份」條目 → 旁證
-          const _cCore = normalizeTitleForMatch(candidateInfo.baseName);
+          // ★★★ v167：**旁證機制**（避免誤殺正版） ★★★
+          //
+          // 站方年份**唔可信**（使用者：「千萬不要相信站點標注的年份」）
+          //   → 裸片名條目嘅站方年份唔可以直接用嚟殺。
+          //
+          // ★ 但如果**同一個站**同時存在「本作品嘅另一個條目」，
+          //   其**有效年份 == TMDb 年份** → 證明呢個站確實用年份區分版本
+          //   → 咁裸片名條目嘅站方年份就代表**另一個年代** → 可以殺 ✅
+          //
+          // ★ 「有效年份」= 內嵌年份 ?? 站方年份（站方刻意寫落片名嘅年份最可信）
+          // ★ 「同系列」判定 = 片名核心**互相包含**（任一方向）
+          //   → 「阿凡達」↔「阿凡達：火與燼」✅
+          //   → 「新生化危機」↔「生化危機2002」✅（前者包含後者）
+          //   → 「大話西遊之月光寶盒」↔（站內冇 1995 年嘅同系列條目）❌ → 唔殺 ✅
+          const _coreOf = (nm, info) => normalizeTitleForMatch(
+            stripSubtitle(String(nm || ''))
+              .replace(/\s*(?:19|20)\d{2}\s*$/, '')
+              .trim());
+          const _cCore = _coreOf(candidateInfo.baseName);
           let _corroborated = false;
           for (const _it of _items) {
             if (!_it || !_it.vod_name) continue;
             if (String(_it.vod_name) === String(candidateInfo.rawName || '')) continue;
             const _itInfo = extractEnhancedInfo(_it.vod_name, _it);
             if (!_itInfo) continue;
-            const _itYr = Number(_itInfo.year ?? _itInfo._year);
-            if (!Number.isFinite(_itYr) || _itYr < 1900) continue;
-            if (Math.abs(_itYr - _tYr) > 1) continue;
-            const _itCore = normalizeTitleForMatch(_itInfo.baseName);
-            if (_itCore !== _cCore) continue;
+            // ★ 有效年份：內嵌年份優先，站方年份次之
+            const _embYr = Number(_itInfo.year ?? _itInfo._year);
+            const _staYr = Number(_it.vod_year) || null;
+            const _effYr = (Number.isFinite(_embYr) && _embYr > 1900) ? _embYr : _staYr;
+            if (_effYr == null || !Number.isFinite(_effYr)) continue;
+            if (Math.abs(_effYr - _tYr) > 1) continue;      // 唔係 TMDb 年份 → 冇用
+            const _itCore = _coreOf(_itInfo.baseName, _itInfo);
+            if (!_itCore || !_cCore) continue;
+            // ★ 互相包含 → 同系列
+            if (!(_itCore.includes(_cCore) || _cCore.includes(_itCore))) continue;
+            // ★★★ v167：**旁證條目必須「片名明確標示年份」** ★★★
+            //
+            // 原因（實測 2026-12-05）：
+            //   《倚天屠龍記》tmdb=87164 (2019) / 暴風資源：
+            //     裸「倚天屠龙记」(vod_year=1978) ← 站方年份錯（實際 1986）
+            //     +「倚天屠龙记2019」(內嵌 2019) ← **明確年份標示** ✅
+            //     → 有旁證 → 殺裸名 ✅
+            //   但站內同時有「倚天屠龙记1986」(內嵌 1986) 呢類**裸系列各版本**
+            //     → 如果旁證可以用「站方年份」，任何一條都會被當旁證
+            //     → 「倚天屠龙记2019」與「倚天屠龙记1986」片名核心完全相同
+            //     → 互相包含成立 → 誤殺 1986 版 ❌
+            //
+            // ★ 收緊判準：旁證條目嘅年份**必須係「內嵌年份」**（片名寫住）
+            //   → 「倚天屠龙记2019」內嵌 2019 ✅ 可做旁證
+            //   → 「倚天屠龙记1986」內嵌 1986 ≠ TMDb 2019 → 唔會做旁證 ✅
+            //   → 「倚天屠龙记大结局」冇內嵌年份 → 唔會做旁證 ✅
+            //
+            // ★ 例外：「阿凡達」對「阿凡達：火與燼」
+            //   → 旁證「阿凡達：火與燼」(2025) 內嵌年份？
+            //     片名冇年份 → 靠站方 vod_year=2025
+            //   → 若嚴格要求內嵌年份 → 呢個旁證失效 → 「阿凡達」(2009) 唔會被殺 ❌
+            //   → 所以：**副標題型同系列條目**（「X：Y」形式）可以用站方年份
+            //     （因為佢片名本身已經同裸片名區分開，唔會係同一作品嘅另一版本）
+            const _embIsTmdbyr = Number.isFinite(_embYr) && _embYr > 1900
+              && Math.abs(_embYr - _tYr) <= 1;
+            const _itHasSubtitle = /[:：]/.test(String(_it.vod_name || ''));
+            if (!_embIsTmdbyr && !_itHasSubtitle) continue;
             _corroborated = true;
             break;
           }
@@ -25409,7 +25458,6 @@ async function performBatchSearch(params) {
     const _buildYearVariantQueries = () => {
       const _out = [];
       try {
-        console.log(`[DBG] _buildYearVariantQueries called, yr=${targetInfo._tmdbReleaseYear}, alias="${targetInfo._aliasSearchQuery}", base="${targetInfo.baseName}"`);
         const _yr = Number(targetInfo._tmdbReleaseYear);
         if (!Number.isFinite(_yr) || _yr < 1900 || _yr > 2100) return _out;
         const _yrStr = String(_yr);
