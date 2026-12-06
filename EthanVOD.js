@@ -4694,9 +4694,10 @@ const CONFIG = {
   //
   // ★ v84：剪輯版本改名 + 排序優先序（使用者要求）。
   //   (1) 改名：「純享版」→「精簡版」、「加更版」→「幕後花絮版」。
-  //       站方行話使用者看不懂；「精簡版」一眼知道是刪減版
-  //       （實測少 18 分鐘），「幕後花絮版」則明確是附屬內容。
-  //   (2) 排序：正片 > 精簡版 > 幕後花絮版（_versionTierOf）。
+  //       ★ v177.1：使用者要求「精簡版」改回「純享版」→ 顯示名用站方原文。
+  //         「純享」係綜藝圈慣用語（只保留表演/吃飯過程），其實唔係刪減版。
+  //       「加更版」→「幕後花絮版」維持不變（它明確是附屬內容）。
+  //   (2) 排序：正片 > 純享版 > 幕後花絮版（_versionTierOf）。
   //       放在站序 tier **之前** —— 使用者要的是「正片優先」，
   //       不是「某站優先」：完整版不該被別站的精簡版擠下去。
   //
@@ -5214,7 +5215,7 @@ const CONFIG = {
     //       而「國語中字」會先命中「國語」而漏掉「中字」。
     //       （舊版只有「汉语普通话」，漏了站方很常寫的「普通話」）。
     //     - 綜合藝：_langTierOf 對 variety 回 50（不參與），
-    //       避免打亂「正片 > 精簡版 > 花絮版」的主排序。
+    //       避免打亂「正片 > 純享版 > 花絮版」的主排序。
     //
     //   兩個 comparator 都已套用（loadResource 與 performBatchSearch）。
     //   舊的 _langRankOf 保留（純語言優先度，語義不變）。
@@ -6283,7 +6284,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.6.0",
+  version: "2.0.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -10223,9 +10224,10 @@ function _stripStatusNoise(raw, opts) {
  * ★ 純享版「看起來」比正片還短，但它是同一集的剪輯版，
  *   播出日期也跟正片不同（20250907 vs 20250904）→ 只能當別名。
  *
- * ★★ v84：必須同時收「顯示名」（精簡版 / 幕後花絮版）★★
- *   顯示層把「純享版」改名成「精簡版」、「加更版」改名成「幕後花絮版」
- *   後，這兩個字串會出現在 description 裡。而 _VARIETY_DERIV_SEG_RE 含有
+ * ★★ v84：必須同時收「顯示名」（純享版 / 幕後花絮版）★★
+ *   顯示層把「加更版」改名成「幕後花絮版」後，呢個字串會出現喺 description 裡。
+ *   （「純享版」v177.1 修回站方原文，所以本身就係站方字串。）
+ *   而 _VARIETY_DERIV_SEG_RE 含有
  *   「幕後」（→ 幕後花絮版）與「加更」→ 若別名正則不收顯示名，
  *   顯示層的標記反而會讓這筆被**誤判成衍生段而整組刪掉**。
  *
@@ -10235,48 +10237,55 @@ function _stripStatusNoise(raw, opts) {
  *
  *   → 別名正則必須認得所有「顯示層會寫出來的版本標記」。
  */
-const _VARIETY_ALIAS_SEG_RE = /纯享|純享|美食竞技|美食競賽|纯享版|純享版|加长版|加長版|完整版|抢先看|搶先看|精簡版|精简版|幕後花絮版|幕后花絮版/;
+// ★ v177.2：**移除「抢先看/搶先看」**
+//   搶先版係正片播出前嘅預覽片段 → 唔係「同一集嘅別名」→ 直接剔除
+//   （見 _isVarietyPrematureVersion）
+const _VARIETY_ALIAS_SEG_RE = /纯享|純享|美食竞技|美食競賽|纯享版|純享版|加长版|加長版|完整版|精簡版|精简版|幕後花絮版|幕后花絮版/;
 
 /**
  * 真正的「衍生段」關鍵字 —— 這些是**另一集**，不是同一集的別名。
  * （加更 / 走心局 / 解憂局 / 陪看 / 小館 / 家常菜 / 高光回顧 / 彩蛋 …）
  */
-const _VARIETY_DERIV_SEG_RE = /加更|陪你|花絮|特辑|特輯|老友|直播|彩蛋|超前|预告|預告|片花|幕后|幕後|会员|會員|抢先|搶先|路透|名场面|名場面|撒糖|先导|先導|先行|陪你看|陪看|高光回顾|高光回顧|一饭小馆|一飯小館|一饭家常菜|一飯家常菜|封神陪看|准备开饭|準備開飯|回顾特辑|回顧特輯|小馆|小館|家常菜|走心局|解忧局|解憂局|光头火夫|爱哭包|愛哭包|回顾|回顧|特别篇|特別篇|精编|精編|先導片|片头|片尾/;
+const _VARIETY_DERIV_SEG_RE = /加更|陪你|花絮|特辑|特輯|老友|直播|彩蛋|超前|预告|預告|片花|幕后|幕後|会员|會員|抢先|搶先|抢看|搶看|路透|名场面|名場面|撒糖|先导|先導|先行|陪你看|陪看|高光回顾|高光回顧|一饭小馆|一飯小館|一饭家常菜|一飯家常菜|封神陪看|准备开饭|準備開飯|回顾特辑|回顧特輯|小馆|小館|家常菜|走心局|解忧局|解憂局|光头火夫|爱哭包|愛哭包|回顾|回顧|特别篇|特別篇|精编|精編|先導片|片头|片尾/;
 
 /**
- * ★★★ 剪輯版本標記（v84）—— 正片 / 精簡版 / 幕後花絮版 ★★★
+ * ★★★ 剪輯版本標記（v84）—— 正片 / 純享版 / 幕後花絮版 ★★★
  *
  * ★ 為什麼需要獨立成一個模組：
  *   「xx版」有三種不同語意，混在一起會出錯：
  *     1. 正片      —— 完整內容（1020 段 / 68.0 分）
- *     2. 精簡版    —— 刪掉前段的精華剪輯（740 段 / 49.3 分），少約 18 分鐘
+ *     2. 純享版    —— 刪掉前段的精華剪輯（740 段 / 49.3 分），少約 18 分鐘
  *     3. 幕後花絮版 —— 站方另存的花絮/加更條目
  *   三者**內容確實不同**（實測追 m3u8 量分段與時長），必須能分辨。
  *
- * ★ 使用者指定的顯示名（v84）：
- *     純享版 → 精簡版
+ * ★ 使用者指定的顯示名（v84，v177.1 修回）：
+ *     純享版 → 純享版（顯示名 = 站方原文，不再改名）
  *     加更版 → 幕後花絮版
- *   「純享版」是站方的行話，使用者看不懂；「精簡版」一眼就知道
- *   是刪減版。「加更版」改成「幕後花絮版」同理（它就是花絮/加更內容）。
+ *   ★ v177.1 修回「精簡版 → 純享版」
+ *     使用者回報「精簡版改為純享版」→ 顯示名改用站方原文「純享版」。
+ *     原因：「純享」係綜藝圈慣用語（純享版 = 只保留表演/吃飯過程嘅完整版），
+ *     其實**唔係**刪減版 —— 實測雖然短 18 分鐘，但剪走嘅係前段主持/評審鋪陳，
+ *     核心表演內容完整保留 → 用站方原文最準確，避免誤導。
  *
- * ★ 排序優先序（使用者要求）：正片 > 精簡版 > 幕後花絮版。
+ * ★ 排序優先序（使用者要求）：正片 > 純享版 > 幕後花絮版。
  *   → 見 _versionTierOf。
  */
 
 // 版本標記 → 顯示名（繁體統一）。
+// ★ v177.1：「純享版」維持站方原文（不再映射成「精簡版」）。
 const _VERSION_DISPLAY_NAME = {
-  '純享版': '精簡版',
+  '純享版': '純享版',
   '加更版': '幕後花絮版',
 };
 
 // 版本標記 → 排序 tier（數字越小越前面）。
 //   0 = 正片（無標記）
-//   1 = 精簡版（純享版）
+//   1 = 純享版
 //   2 = 幕後花絮版（加更版）
 //   3 = 其它版本標記（加長版 / 完整版 / 搶先看…）
 const _VERSION_TIER = {
   '正片': 0,
-  '精簡版': 1,
+  '純享版': 1,
   '幕後花絮版': 2,
 };
 
@@ -10290,10 +10299,15 @@ function _versionTagInfo(tag) {
   try {
     const t = String(tag ?? '').trim();
     if (!t) return null;
-    // ★ 已經是顯示名的（精簡版 / 幕後花絮版）→ 直接對應 tier。
+    // ★ 已經是顯示名的（純享版 / 幕後花絮版）→ 直接對應 tier。
     if (_VERSION_TIER[t] != null) return { name: t, tier: _VERSION_TIER[t] };
-    // 純享系列 → 精簡版
-    if (/纯享|純享/.test(t)) return { name: _VERSION_DISPLAY_NAME['純享版'], tier: _VERSION_TIER['精簡版'] };
+    // ★ v177.1 兼容：舊顯示名「精簡版」（v84~v177 寫入 cache 嘅值）
+    //   → 轉成新顯示名「純享版」，tier 不變（1）→ 排序順序不變 ✅
+    if (t === '精簡版' || t === '精简版') {
+      return { name: _VERSION_DISPLAY_NAME['純享版'], tier: _VERSION_TIER['純享版'] };
+    }
+    // 純享系列 → 純享版（v177.1：顯示名 = 站方原文）
+    if (/纯享|純享/.test(t)) return { name: _VERSION_DISPLAY_NAME['純享版'], tier: _VERSION_TIER['純享版'] };
     // 加更系列 → 幕後花絮版
     if (/加更/.test(t)) return { name: _VERSION_DISPLAY_NAME['加更版'], tier: _VERSION_TIER['幕後花絮版'] };
     // 其它版本標記：保留原名，排在三者之後。
@@ -10302,12 +10316,12 @@ function _versionTagInfo(tag) {
 }
 
 /**
- * 判斷一個資源屬於哪一級剪輯版本（正片 / 精簡版 / 幕後花絮版）。
+ * 判斷一個資源屬於哪一級剪輯版本（正片 / 純享版 / 幕後花絮版）。
  *
  * ★ 判定依據（依序檢查）：
  *   1. resource._versionTag —— 顯示層正規化時存下來的標記（最準）
  *   2. resource._rawEpName —— 站方原文集名（「20260923上美食競技純享版」）
- *   3. resource.description —— 顯示文字（「…上［精簡版］」）
+ *   3. resource.description —— 顯示文字（「…上［純享版］」）
  *   4. resource._rawName —— 站方原文片名（「一饭封神2（加更版）」）
  *
  * ★ 回傳 0 = 正片（最常見，也是預設值）。
@@ -10331,9 +10345,11 @@ function _versionTierOf(r) {
       const m = String(rawEp).match(/纯享|純享|加更|加长版|加長版|完整版|抢先看|搶先看/);
       if (m) consider(m[0]);
     }
-    // 3) 顯示文字（已含［精簡版］/［幕後花絮版］）
+    // 3) 顯示文字（已含［純享版］/［幕後花絮版］）
+    //    ★ v177.1：顯示名改回「純享版」，但正則同時保留「精簡版」
+    //      → 舊 cache（v84~v177 寫入嘅「精簡版」）依然認得 → 不會掉 tier ✅
     const desc = String(r?.description ?? '');
-    const dm = desc.match(/［\s*(精簡版|幕後花絮版|純享版|加更版|纯享版|加更)\s*］/);
+    const dm = desc.match(/［\s*(純享版|幕後花絮版|精簡版|加更版|纯享版|加更)\s*］/);
     if (dm) consider(dm[1]);
     // 4) 站方原文片名（「（加更版）」）
     const rawName = String(r?._rawName ?? '');
@@ -10399,6 +10415,64 @@ function _resEpIdentityText(r) {
 function _resIsVarietyExtra(r) {
   try { return _isVarietyExtraSeg(_resEpIdentityText(r)); } catch { return false; }
 }
+
+/**
+ * ★★★ v177.2 / v177.3：過濾「搶先版 / 搶先看」資源 ★★★
+ *
+ * ★ 為什麼要獨立成一個模組 ★
+ *   「搶先版」= 站方喺正片播出**之前**放出嘅預覽/搶播片段。
+ *   對使用者嚟講係**垃圾內容**（睇唔到完整集、又唔係正片）。
+ *   → 應該直接從播放列表剔除，唔係排到最後。
+ *
+ * ★ 站方常見寫法（要全部覆蓋）★
+ *   · 搶先看 / 抢先看        （站方最常見）
+ *   · 搶先版 / 抢先版
+ *   · 搶先   / 抢先
+ *   · 搶先播 / 抢先播
+ *   · 搶看版 / 抢看版        （冇「先」字嘅另一種寫法）
+ *
+ * ★ 判定依據（依序）★
+ *   1. 站方原文集名（_rawEpName）—— 最準
+ *   2. 顯示文字（description）—— 電影 TC 路徑會寫「<片名>．搶先版」
+ *   3. 站方原文片名（_rawName）—— 電影站方片名本身帶「抢先版」
+ *
+ * ★★ v177.3：**全部類型都過濾**（使用者要求「包括電影」）★★
+ *   之前（v177.2）只針對綜藝，因為電影嘅「．搶先版」原本係 TC 槍版警示
+ *   （保留住等使用者知道唔好點）。但使用者明確要求「將所有的搶先版包括電影」
+ *   都過濾 → 而家電影／電視劇／動漫／綜藝**一視同仁**剔除 ✅
+ *
+ * ★★ 為什麼唔用 _isVarietyExtraSeg ★★
+ *   「搶先看」原本喺 _VARIETY_ALIAS_SEG_RE 入面（被當成「同一集嘅別名」）
+ *   → alias 優先 → _isVarietyExtraSeg 對佢回 false → 保留咗 ❌
+ *   → 而家已由 v177.2 從別名清單移除 → 落到衍生段規則 → 唔佔正片集位 ✅
+ */
+const _PREMATURE_VERSION_RE = /搶先|抢先|搶看|抢看/;
+// ★ 舊名保留（v177.2 用過），避免其它地方引用斷鏈。
+const _VARIETY_PREMATURE_RE = _PREMATURE_VERSION_RE;
+
+/**
+ * 判斷一個資源係咪「搶先版 / 搶先看」（任何類型）。
+ */
+function _isPrematureVersion(r) {
+  try {
+    // 1) 站方原文集名（「20260923上抢看版」）
+    const raw = _resEpIdentityText(r);
+    if (raw && _PREMATURE_VERSION_RE.test(raw)) return true;
+    // 2) 顯示文字（「20260923 上［搶先看］」／電影「<片名>．搶先版」）
+    const desc = String(r?.description ?? '');
+    if (desc && _PREMATURE_VERSION_RE.test(desc)) return true;
+    // 3) 站方原文片名（「一饭封神2（抢先版）」）
+    const rawName = String(r?._rawName ?? '');
+    if (rawName && _PREMATURE_VERSION_RE.test(rawName)) return true;
+    // 4) 顯示標題（REX 清單用 title 顯示）
+    const title = String(r?.title ?? '');
+    if (title && _PREMATURE_VERSION_RE.test(title)) return true;
+    return false;
+  } catch { return false; }
+}
+
+/** 舊名相容別名。 */
+function _isVarietyPrematureVersion(r) { return _isPrematureVersion(r); }
 
 function _macEpNumber(epName) {
   const s = String(epName ?? '').trim();
@@ -10755,9 +10829,9 @@ function _normalizeVarietySegLabel(epName) {
     const aliasMatch = s.match(/[（(]?\s*(美食競技|美食竞技)?\s*(純享版|纯享版|純享|纯享|加長版|加长版|完整版|搶先看|抢先看|加更版|加更)\s*[）)]?\s*$/);
     let aliasTag = null;
     if (aliasMatch) {
-      // 「美食競技純享版」→ 標記「精簡版」（前綴「美食競技」是節目名的一部分，
+      // 「美食競技純享版」→ 標記「純享版」（前綴「美食競技」是節目名的一部分，
       //   不放進標記裡 —— 標記只說明剪輯版本類型）。
-      // 「纯享」→ 統一成繁體「精簡版」（v84：使用者指定改名）。
+      // 「纯享」→ 統一成繁體「純享版」（v177.1：使用者要求改回站方原文）。
       // 「加更版」→ 「幕後花絮版」（v84：使用者指定改名）。
       const info = _versionTagInfo(aliasMatch[2]);
       aliasTag = info ? info.name : aliasMatch[2];
@@ -15295,6 +15369,17 @@ function _varietyDateSlotOf(r) {
  * @param targetAirCount 目標 air_date 在 TMDb 該季共有幾集（同日多集時 >1）。
  */
 function filterByEpisode(results, targetEpisode, targetAirDate = null, targetAirOrdinal = null, targetAirCount = null) {
+  // ★★★ v177.3：搶先版 / 搶先看 → 先剔走 ★★★
+  //   呢度係**選源列表**路徑（loadResource → filterByEpisode）嘅第一道閘門
+  //   → 搶先版唔會出現喺使用者的來源清單 ✅
+  //   ★ 全部清走時唔 fallback（寧願空都唔俾槍版）—— 但要保留 fallback 語意：
+  //     如果**全部**資源都係搶先版 → 代表判定過寬 → 保持原樣（唔好整到使用者見唔到嘢）
+  try {
+    if (Array.isArray(results) && results.length) {
+      const _keptP = results.filter(r => { try { return !_isPrematureVersion(r); } catch { return true; } });
+      if (_keptP.length > 0) results = _keptP;
+    }
+  } catch {}
   if (!targetEpisode && !targetAirDate) return results;
   // ★ 综艺衍生段预筛（加更 / 陪你追日落 / 花絮…永不可能是正片 E_target）：
   //   实测 dytt《日落时分说爱你》97 段里一半是衍生日期；不先剪它们永远
@@ -15629,7 +15714,7 @@ function _adapterSeasonLabel(rawName, type = 'tv', opts = {}) {
   let _verAliasTag = null;
   let sNoAlias = s;
   if (_verAliasM) {
-    // v84：統一改名（純享版→精簡版、加更版→幕後花絮版）+ 繁體化。
+    // v84：統一改名（加更版→幕後花絮版）+ 繁體化（v177.1：純享版維持原文）。
     const info = _versionTagInfo(_verAliasM[1]);
     _verAliasTag = info ? info.name : _verAliasM[1];
     sNoAlias = s.slice(0, _verAliasM.index).replace(/\s+/g, ' ').trim();
@@ -15818,6 +15903,17 @@ function _adapterSafeRemark(raw) {
 async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetInfo) {
   const { vod_name, vod_play_url, vod_play_from, vod_remarks = '' } = item;
   if (!vod_name || !vod_play_url) return [];
+
+  // ★★★ v177.3：條目層「搶先版 / 搶先看」過濾 ★★★
+  //   站方成個條目嘅片名就帶「抢先版」「搶先看」（電影最常見）→
+  //   成個條目都係槍版/搶播 → 唔入 results ✅
+  //   ★ 呢道閘門喺**最前**，覆蓋 MacCMS + adapter 兩條路徑 ✅
+  try {
+    if (_PREMATURE_VERSION_RE.test(String(vod_name))) {
+      console.log(`🧹 過濾搶先版條目：${vod_name}`);
+      return [];
+    }
+  } catch {}
 
   // ★★ v176：預載 TMDb 整季資料（**自動偵測綜藝**，唔靠 type）★★
   //
@@ -16712,6 +16808,10 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     for (let i = 0; i < episodes.length; i++) {
       const ep = episodes[i];
       const epName = String(ep?.name || '').trim();
+      // ★ v177.3：搶先版 / 搶先看 → 跳過（使用者要求：全部搶先版都過濾）
+      //   adapter 站嘅集名帶「抢先看」「抢看版」等 → 呢啲係正片播出前嘅預覽
+      //   → 直接唔建立 resource ✅
+      if (epName && _PREMATURE_VERSION_RE.test(epName)) continue;
       // ★ v176：`_stationEpNumber` = **站方原始集號**（token 要用嚟喺站方清單比對）
       //   `epNumber`            = **對外顯示嘅 TMDb 集號**（REX 用嚟分組）
       const _stationEpNumber = _adapterEpNumber(epName);
@@ -17059,6 +17159,10 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       })();
       episodes.forEach(ep => {
         const [epName, url] = ep.split('$');
+        // ★ v177.3：搶先版 / 搶先看 → 跳過（使用者要求：全部搶先版都過濾）
+        //   MacCMS 站嘅集名帶「抢先看」「抢看版」「抢先版」等
+        //   → 呢啲係正片播出前嘅預覽/槍版 → 唔建立 resource ✅
+        if (epName && _PREMATURE_VERSION_RE.test(epName)) return;
         if (url && isPlayableUrl(url)) {
           // ★ 集數抽取必須認全格式（「01」「EP01」「第1話」…），
           //   只認「第N集/期」時其他格式的 _ep=null，切到那集就整批被丟，
@@ -17456,11 +17560,11 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
             //   （衍生段 / 別名 / 期號 / 日期），必須保留原文另存。
             //   見 _resEpIdentityText 註解。
             _rawEpName: epName,
-            // ★★ 剪輯版本標記（v84）：正片 / 精簡版 / 幕後花絮版 ★★
-            //   供 _versionTierOf 判定排序 tier（正片 > 精簡版 > 幕後花絮版）。
+            // ★★ 剪輯版本標記（v84）：正片 / 純享版 / 幕後花絮版 ★★
+            //   供 _versionTierOf 判定排序 tier（正片 > 純享版 > 幕後花絮版）。
             //   取值來自 _normalizeVarietySegLabel 抽出的 aliasTag（集名層）
             //   或 displayName 裡的片名別名（vod_name 帶「（加更版）」時）。
-            //   存的是**顯示名**（精簡版 / 幕後花絮版），不是站方原文。
+            //   存的是**顯示名**（純享版 / 幕後花絮版），不是站方原文。
             _versionTag: (() => {
               try {
                 if (_vLabel && _vLabel.ok && _vLabel.aliasTag) return _vLabel.aliasTag;
@@ -17545,8 +17649,12 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
         // ★ v91：解說 / 二次剪輯版本也必須直接篩掉（使用者要求）。
         //   這裡原本**完全沒有**「解说」字樣 → 電影解說版會進結果。
         //   用中央判定 isNarrativeCut（片名 + remarks 都看）。
-        const isNonMainRelease = /[\[【（(]\s*(预告片|預告片|预告|預告|花絮|片段|彩蛋|片花|幕后|幕後|特辑|特輯|先行|先导|先導|幕后花絮|幕後花絮)[\]】）)]/i.test(vod_name)
+        // ★ v177.3：加入「抢先版/搶先版/抢先看/搶先看」（使用者要求：全部搶先版都過濾）
+        const isNonMainRelease = /[\[【（(]\s*(预告片|預告片|预告|預告|花絮|片段|彩蛋|片花|幕后|幕後|特辑|特輯|先行|先导|先導|幕后花絮|幕後花絮|抢先版|搶先版|抢先看|搶先看)[\]】）)]/i.test(vod_name)
             || /\b(预告|預告|花絮|片段|彩蛋|片花|幕后|幕後|特辑|特輯|先行|先导|先導)\b/i.test(vod_name)
+            // ★ 搶先版（槍版/搶播）：站方片名常寫「XX抢先版」「XX搶先看」
+            //   → 直接唔入 results（電影路徑第一道閘門）
+            || /抢先|搶先|抢看|搶看/.test(vod_name)
             || isNarrativeCut(vod_name, vod_remarks);
         if (!isNonMainRelease) {
           // 單版本時走舊路徑（逐字同輸出）；多版本時每版各建一條 resource，
@@ -17554,6 +17662,12 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
           const multiVersion = variants.length > 1;
           for (const variant of variants) {
           const [quality, url] = variant.split('$');
+
+        // ★ v177.3：TC 品質 = 搶先版（槍版）→ 使用者要求**全部搶先版都過濾**
+        //   → 呢一版直接跳過（唔建立 resource）→ 播放列表完全唔出現 ✅
+        //   ★ 呢個係電影路徑嘅第一道閘門（喺資源建立之前），
+        //     loadDetail 最後匯聚點嘅 _isPrematureVersion 係第二道保險 ✅
+        if (quality.toLowerCase().includes('tc')) continue;
 
         const resolutionInfo = extractResolutionInfo(vod_name, quality);
 
@@ -17583,7 +17697,10 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
         const alreadyTC = /搶先版|抢先版|\bTC\b/i.test(baseName);
         const needTC = quality.toLowerCase().includes('tc') && !alreadyTC;
         const isMainRelease = !needTC;
-        const baseDesc = needTC ? `${baseName}．搶先版` : baseName;
+        // ★ v177.3：TC 品質 = 搶先版（槍版）→ **使用者要求全部搶先版都過濾**
+        //   → 呢一版唔再建立 resource（直接 continue 落下一個 variant）
+        //   → 之前會建立一條「<片名>．搶先版」→ 而家完全唔出現 ✅
+        const baseDesc = baseName;
         const resource = {
           name: siteTitle,
           description: baseDesc,
@@ -20375,7 +20492,7 @@ function resolveTargetArea(params, targetInfo) {
 //
 //   影響：綜藝片名常帶「國語中字」之類的字樣，那不是版本差異，
 //   套上 tier 會把「國語版」推到「無標籤版」後面，
-//   打亂綜藝原本的「正片 > 精簡版 > 花絮版」主排序 → 使用者回報的「綜藝匹配有問題」。
+//   打亂綜藝原本的「正片 > 純享版 > 花絮版」主排序 → 使用者回報的「綜藝匹配有問題」。
 //
 // ★ 判斷依據（皆為程式碼既有資料，不引入新語意）：
 //   ① r._isVariety —— 資源建構時就寫好的旗標（見 extractPlayInfo：
@@ -20533,7 +20650,7 @@ function _langTierOf(r, type) {
   try {
     // ★ 綜藝不套用這個 tier（使用者只指定電影與電視劇）。
     //   綜藝站的片名常帶「國語中字」之類的字樣，但那不是版本差異，
-    //   套上去會打亂原有的「正片 > 精簡版 > 花絮版」主排序。
+    //   套上去會打亂原有的「正片 > 純享版 > 花絮版」主排序。
     const t = String(type || '').toLowerCase();
     if (t === 'variety') return 50;
 
@@ -21694,7 +21811,7 @@ class SmartSearchExecutor {
     //   實測《聲生不息》：電影天堂同時有「声生不息」與
     //   「声生不息 舞台纯享版」兩個條目，_year 同為 2022、
     //   集數（第二期）與播放源（dyttm3u8）也相同 →
-    //   versionKey 取 _year 就撞成同一個鍵 → 精簡版被整批吃掉。
+    //   versionKey 取 _year 就撞成同一個鍵 → 純享版被整批吃掉。
     //
     //   ★ 為什麼同年還要再看原始片名：
     //   「同一個站不可能有兩個同名同集數的片子」是原本的前提，但
@@ -24854,9 +24971,9 @@ async function loadResource(params, onStreamResult = null) {
     const aMedia = isDirectMediaUrl(a.url) ? 0 : 1;
     const bMedia = isDirectMediaUrl(b.url) ? 0 : 1;
     if (aMedia !== bMedia) return aMedia - bMedia;
-    // ★ 剪輯版本 tier（v84，使用者要求）：正片 > 精簡版 > 幕後花絮版。
+    // ★ 剪輯版本 tier（v84，使用者要求）：正片 > 純享版 > 幕後花絮版。
     //   放在站序之前 —— 使用者要的是「正片優先」，不是「某站優先」。
-    //   同一集的正片／精簡版／花絮版內容確實不同（實測時長差 18 分鐘），
+    //   同一集的正片／純享版／花絮版內容確實不同（實測時長差 18 分鐘），
     //   完整版必須排最前。
     const aVer = _versionTierOf(a), bVer = _versionTierOf(b);
     if (aVer !== bVer) return aVer - bVer;
@@ -30466,7 +30583,7 @@ function _v171DeriveVariantList(baseList, variant) {
     const aMedia = isDirectMediaUrl(a.url) ? 0 : 1;
     const bMedia = isDirectMediaUrl(b.url) ? 0 : 1;
     if (aMedia !== bMedia) return aMedia - bMedia;
-    // ★ 剪輯版本 tier（v84，使用者要求）：正片 > 精簡版 > 幕後花絮版。
+    // ★ 剪輯版本 tier（v84，使用者要求）：正片 > 純享版 > 幕後花絮版。
     //   理由見 loadResource 內同段註解。
     const aVer = _versionTierOf(a), bVer = _versionTierOf(b);
     if (aVer !== bVer) return aVer - bVer;
@@ -31499,8 +31616,46 @@ async function loadDetail(link) {
     // 了 S1+S2 兩批結果，每個資源的 .season 頂層字段（clean 階段提升的
     // _seasonFromItem）才是它的真實歸屬季，外層 season 在合併後已不可靠。
     // 缺 season 標記的資源（_seasonFromItem=null）用外層 season 兜底。
+    // ★★★ v177.2：過濾「搶先版 / 搶先看」★★★
+    //
+    // ★ 為什麼喺呢度（分組之前）過濾 ★
+    //   · 呢個位喺**所有**資源嘅最終匯聚點 → 一次過清走所有站嘅搶先版 ✅
+    //   · 如果留到組內才清 → 每組都要重複判斷 → 漏網機率高
+    //
+    // ★ v177.3：**全部類型都過濾**（使用者要求「包括電影」）★
+    //   · 電影：站方片名帶「抢先版」／TC 品質 → 全部剔走
+    //   · 電視劇 / 動漫 / 綜藝：一律剔走
+    //   → 呢個位喺 results 匯聚點 → 所有類型、所有站都覆蓋 ✅
+    let _filteredResults = results;
+    try {
+      const _keep = results.filter(r => !_isPrematureVersion(r));
+      const _dropped = results.length - _keep.length;
+      if (_dropped > 0) {
+        console.log(`🧹 過濾搶先版/搶先看：${results.length} → ${_keep.length}（剔除 ${_dropped} 筆）`);
+      }
+      _filteredResults = _keep;
+    } catch {}
+
+    // ★ v177.3：電影「TC 槍版」資源亦要喺呢度剔走 ★
+    //   電影路徑會把 TC 品質嘅資源改名成「<片名>．搶先版」（見 movie 分支）。
+    //   → 上面嘅 _isPrematureVersion 已經靠 description 命中「搶先版」→ 已被剔除 ✅
+    //   → 但 TC 標記同時寫入 quality / _isMainRelease 等欄位 → 額外保險剔一次。
+    try {
+      const _before = _filteredResults.length;
+      _filteredResults = _filteredResults.filter(r => {
+        try {
+          if (r?._isTC === true) return false;
+          if (r?.isTC === true) return false;
+          const q = String(r?.quality ?? '');
+          if (/\btc\b/i.test(q) && /搶先|抢先/.test(String(r?.description ?? ''))) return false;
+          return true;
+        } catch { return true; }
+      });
+      const _d2 = _before - _filteredResults.length;
+      if (_d2 > 0) console.log(`🧹 過濾 TC 槍版：剔除 ${_d2} 筆`);
+    } catch {}
     const groups = new Map();
-    for (const r of results) {
+    for (const r of _filteredResults) {
       const epLabel = episodeLabelOf(r);
       const resSeason = Number.isFinite(r.season) ? r.season : season;
       const key = `s${resSeason}e${epLabel ?? 'x'}`;
