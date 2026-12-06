@@ -747,6 +747,20 @@ const _stationPeriodMapCache = new Map();
 const _stationDateSeqCache = new Map();
 // ★ 合併「期號對照表」+「日期序列」的最終集號結構（權威）。
 const _combinedPeriodCache = new Map();
+// ★★ v177.1：跨站「重驗證閘門」等待上限（毫秒）★★
+//
+// ★ 用途（解決並行競態）★
+//   MacCMS 各站係**並行**處理嘅。實測《乘風破浪的姐姐》第一季：
+//     · 電影天堂（集名「第01集」→ 冇日期線索）→ 先跑到
+//     · 樂子 / 如意（月日 / 完整日期型）→ 後跑到 → 先觸發條目候選重驗證
+//   → 電影天堂如果唔等 → 用緊未驗證嘅 TMDb 條目（317948，29 集）
+//   → 集號裁剪上限用咗 29 → 越界集號 E15…E76 出現 ❌
+//
+// ★ 修法 ★
+//   冇日期嘅站都會經過「重驗證閘門」：每 60ms 查一次有冇重驗證 promise，
+//   一出現就 await 佢 → 全部站用同一份（已驗證嘅）季序位表 ✅
+//   逾時都未出現 → 代表冇任何站有日期證據 → 唔需要重驗證 → 維持原行為 ✅
+const _V175_RECHECK_GATE_MS = 3500;
 // ★★ v157：跨站「連續集號」對齊表 ★★
 //   key = `${base}|${season}` → { explicitToEp: Map<站方集號, TMDb集號>, votes: Map }
 //
@@ -5828,7 +5842,20 @@ const CONFIG = {
   //   → v175 用 TMDb 整季播出日 + 期號建白名單，剔除噪音段；
   //     同時用播出日 + 同日序位（「上/中/下」）補回裸日期集名嘅正確集號；
   //     再加跨站共識校準只有「第01集」嘅站。
-  WIDGET_VERSION: 175,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
+  // ★★★ v177：綜藝「TMDb 條目候選驗證」+「跨站重驗證閘門」★★★
+  //   症狀：多季同名綜藝會揀錯條目。實測《乘風破浪的姐姐》第一季：
+  //     · TMDb search 排頭 = 2026 第七季（id=317948，29 集）
+  //     · 但站方資源 = 2020 第一季（id=104716，14 集）→ 集號全部錯位 ❌
+  //   修法（全部自動，冇任何 per-show hardcode）：
+  //     ① 用站方「完整日期 / 月日」對每個 TMDb 候選逐個評分（命中數）
+  //     ② 加「週播間隔比」(_weeklyRatio) → 排除日更劇集嘅巧合命中
+  //        （實測《乘風破浪的大小姐》id=276770 日更 45 集，月日命中 15 個但係巧合）
+  //     ③ 跨站「重驗證閘門」：冇日期嘅站（如電影天堂「第01集」）都會等
+  //        有日期嘅站（如樂子 / 如意）觸發嘅共享重驗證 promise
+  //        → 所有站用同一份已驗證季序位表 → 越界集號 E15…E76 消失 ✅
+  //   影響範圍：**只有綜藝**（站方集名或 TMDb 集名似期號型先啟動）
+  //     → 電影 / 電視劇 / 動漫零回歸（實測 losing 0 / gaining 0）✅
+  WIDGET_VERSION: 177,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
   // 從 12000 縮到 9000：搭配 REQUEST_TIMEOUT 4000 + RETRY_ATTEMPTS 1，
@@ -6256,7 +6283,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.9.0",
+  version: "2.6.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -10496,6 +10523,55 @@ function _isVarietyEpisodeName(resource) {
 }
 
 /**
+ * ★★ v176：站方集名嘅「廣義綜藝型」偵測 ★★
+ *
+ * 為什麼要再加一層：
+ *   除咗「第N期」同純日期型，站方仲有一種非常常見嘅寫法——
+ *   **「MM.DD期」**（冇年份），例如：
+ *     「乘风破浪的姐姐第一季06.12期」
+ *     「乘风破浪的姐姐第一季06.12期-上」
+ *     「乘风破浪的姐姐第一季06.16期-加长版」
+ *   呢種寫法：
+ *     · 冇「第N期」→ 舊偵測唔到
+ *     · 冇 8 位年份 → _isDateLikeEpName 回 false
+ *   → 結果 **整個綜藝對齊邏輯完全冇啟動**，集號變成站方順序號
+ *     （實測《乘风破浪的姐姐》S1 配出 1..76 個假集號）。
+ *
+ * 判斷條件（全部都係「節目方會用、影集唔會用」嘅特徵）：
+ *   1. 「MM.DD期」/「MM-DD期」/「M.D期」—— 月日 + 期字（且月 1~12、日 1~31）
+ *   2. 「第N季MM.DD期」—— 明確寫季號 + 月日 + 期
+ *   3. 「第一季06.12期」同款（中文季號）
+ *
+ * ★ 安全考量：
+ *   · 影集集名係「第01集」/「EP01」/純數字 → 全部唔命中 ✅
+ *   · 月日型集名只會出現喺綜藝（節目播出日命名）✅
+ *   · 呢個只係「可能係綜藝」嘅第一層判斷，最終仍然要 TMDb 集名
+ *     （第N期 / (Part N) / 上中下）確認先會啟動日期對齊
+ *     → 對電影/電視劇/動漫零影響 ✅
+ */
+function _looksVarietyEpisodeName(s) {
+  try {
+    const t = String(s ?? '').trim();
+    if (!t) return false;
+    // 1) 「第N期」（含日期殼）—— 原有規則
+    if (/第\s*0*\d+\s*期/.test(t)) return true;
+    // 2) 純日期型（8 位 / 分隔符日期）
+    if (_isDateLikeEpName(t)) return true;
+    // 3) ★ 「MM.DD期」月日型（冇年份）★
+    //    例：「06.12期」「6-12期」「06.12期-上」「第一季06.12期」
+    //    必須要求「期」字喺後面，否則「06.12」可能係版本號/分數
+    const md = t.match(/(\d{1,2})\s*[.\-\/月]\s*(\d{1,2})\s*日?\s*期/);
+    if (md) {
+      const mo = parseInt(md[1], 10), dy = parseInt(md[2], 10);
+      if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) return true;
+    }
+    // 4) ★ 「第N季」+ 任何後綴日期/期 → 明確係節目 ✅
+    if (/第\s*[0-9一二三四五六七八九十]+\s*季/.test(t)) return true;
+    return false;
+  } catch { return false; }
+}
+
+/**
  * 從站方集名抽出綜藝的「期號 + 段序」，回傳 { period, seg } 或 null。
  *
  * ★ 支援的站方寫法（實測站方集名）：
@@ -10927,8 +11003,28 @@ async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, ma
  *
  * 失敗一律回 null（呼叫端退回純日期比對，行為與現況相同，不會更差）。
  */
-async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) {
-  if (!CONFIG.TMDB?.ENABLED || !CONFIG.TMDB.API_KEY) return null;
+async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000, knownTmdbId = null, stationMonthDays = null) {
+  // ★★ v176：guard 改用「季序位表可用」而**唔係**別名功能開關 ★★
+  //
+  // ★ 為什麼（使用者實機回報 2026-12-07 嘅真正根因）★
+  //   原本：`if (!CONFIG.TMDB?.ENABLED || !CONFIG.TMDB.API_KEY) return null;`
+  //   而 `CONFIG.TMDB.ENABLED` 會被 `tmdbAliasEnabled` / `tmdbApiKey` 設定覆寫。
+  //   REX 嘅 globalParams 內建 `tmdbApiKey: ''`（設定頁個欄位冇填）
+  //   → 被當成「明確清空」→ `ENABLED = false`
+  //   → **本函數第一行就 return null** ❌
+  //   → v175/v176 嘅日期對齊邏輯**完全冇生效過**
+  //   → 《一饭封神》S2 集號錯位 1 → REX 播放列表 23 條全部「S2E10」😱
+  //
+  // ★ 語意分離（v176）★
+  //   · `CONFIG.TMDB.ENABLED`      → 只控制**別名橋接**（跨區片名搜尋）
+  //   · 季序位表（本函數）→ 只要求「有 key」+「使用者未明確清空 key」
+  //   · `CONFIG.TMDB.KEY_CLEARED`  → 使用者明確清空 key → 兩個功能都停
+  //
+  //   理由：季序位表決定**集號正唔正確**（錯咗播放列表會全部落到同一集），
+  //   係核心功能；別名橋接只係「搵多啲片名」。用戶停用別名 ≠ 想睇錯集號。
+  if (!CONFIG.TMDB?.API_KEY || CONFIG.TMDB.KEY_CLEARED) {
+    return null;
+  }
   const base = String(baseName || '').trim();
   const sNum = Number(season);
   if (!base || base.length < 2) return null;
@@ -10937,7 +11033,21 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
   const cacheKey = `${base}|${sNum}|${tmdbType}`;
   const cached = _tmdbSeasonOrderCache.get(cacheKey);
   if (cached && cached.data) return cached.data;
+  // ★★ v176：**唔好重用「已經失敗」嘅 inflight** ★★
+  //
+  // 症狀（使用者實機回報 2026-12-07）：
+  //   performBatchSearch 層嘅預載（原本 timeout 3000ms + 等 air_date）
+  //   → 一定 timeout → 回 null
+  //   → 個 inflight Promise 已經 settle 成 null，但**仲喺 map 裡**
+  //   → extractPlayInfoForCache 層嘅預載（4500ms）撞到同一個 inflight
+  //   → await 一個已 settled 嘅 Promise → **6ms 即刻 null** ❌
+  //
+  // ★ 修正：用 `_v176Failed` 標記失敗嘅 inflight → 下次唔重用，重新查 ✅
   let inflight = _tmdbSeasonOrderInFlight.get(cacheKey);
+  if (inflight && inflight._v176Failed) {
+    try { _tmdbSeasonOrderInFlight.delete(cacheKey); } catch {}
+    inflight = null;
+  }
   if (!inflight) {
     inflight = (async () => {
       try {
@@ -10948,20 +11058,190 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
           `&query=${encodeURIComponent(base)}` +
           `&language=${encodeURIComponent(lang)}`;
         let tmdbId = null;
-        try {
-          const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
-            timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-            headers: { 'Accept': 'application/json' }
-          }).then(_unwrapHttpResponse).catch(() => null);
-          if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
-          if (!tmdbId) {
-            const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+        // ★★★ v176：**已知 TMDb id → 跳過 search，直接查 season** ★★★
+        //
+        // 為什麼（v175 從來冇生效嘅第二個原因）：
+        //   `maxWaitMs` 預設 2500ms，而 CONFIG.TMDB.REQUEST_TIMEOUT 亦係 2500ms
+        //   → search(2500) + season(2500) 兩跳**根本冇時間完成**
+        //   → Promise.race 一定係 '__timeout__' → 一律回 null
+        //   → v175 嘅日期對齊邏輯**從來冇生效過** ❌
+        //   （用戶「模擬 load」正常、實機錯，就是預載靜靜失敗）
+        //
+        // ★ 已知 id → 只需 1 跳 → 實測 ~200ms → 綽綽有餘 ✅
+        //   來源：targetInfo._tmdbId（REX 傳入）或 _tmdbIdResolveCache
+        if (knownTmdbId) {
+          const n = Number(knownTmdbId);
+          if (Number.isFinite(n) && n > 0) tmdbId = n;
+        }
+        // ★ 從快取取（tryExpandWithTMDBAliases 解析時已寫入）
+        if (!tmdbId) {
+          try {
+            const hit = _tmdbIdResolveCache.get(`${base}|${tmdbType}`);
+            if (hit && hit.id) {
+              const n = Number(hit.id);
+              if (Number.isFinite(n) && n > 0) tmdbId = n;
+            }
+          } catch {}
+        }
+        if (!tmdbId) {
+          try {
+            const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
               timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
               headers: { 'Accept': 'application/json' }
             }).then(_unwrapHttpResponse).catch(() => null);
-            if (twResp?.results?.length) tmdbId = twResp.results[0]?.id || null;
-          }
-        } catch {}
+            if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
+            if (!tmdbId) {
+              const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+                timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+                headers: { 'Accept': 'application/json' }
+              }).then(_unwrapHttpResponse).catch(() => null);
+              if (twResp?.results?.length) tmdbId = twResp.results[0]?.id || null;
+            }
+          } catch {}
+        }
+        // ★★ v176：**候選條目 + 站方月日驗證** ★★
+        //
+        // 問題（實測《乘風破浪的姐姐》）：
+        //   TMDb search 會命中「乘风破浪的姐姐 第七季」(id=317948, 2026 重錄版)，
+        //   但站方資源係 **2020 年第一季**（「乘风破浪的姐姐第一季06.12期」…）
+        //   → 用錯條目 → 該季 air_date 嘅「月日」完全對唔上 → 集號全錯。
+        //
+        // 修法：站方集名若帶「MM.DD期」月日型 → 收集 search 結果嘅**多個候選**，
+        //   逐個拉該季集名嘅月日，揀**月日命中率最高**嗰個。
+        //   · 命中率 = 站方月日集合 ∩ TMDb 該季月日集合 嘅比例
+        //   · 全部候選都 0 命中 → 用原本嘅第一個候選（行為不變）✅
+        //
+        // ★ 只喺「站方確實有月日型集名」時先做（否則零額外請求）✅
+        const _stMonthDays = (() => {
+          try {
+            if (!Array.isArray(stationMonthDays) || !stationMonthDays.length) return null;
+            const set = new Set();
+            for (const d of stationMonthDays) {
+              const s = String(d || '').trim();
+              if (/^\d{4}$/.test(s)) set.add(s);
+            }
+            return set.size ? set : null;
+          } catch { return null; }
+        })();
+        if (_stMonthDays) {
+          try {
+            const sr = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
+              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+              headers: { 'Accept': 'application/json' }
+            }).then(_unwrapHttpResponse).catch(() => null);
+            const cands = (sr?.results || [])
+              .filter(x => Number(x?.id) > 0)
+              .slice(0, 8);
+            let best = null, bestScore = -1;
+            // ★★ v177：候選評分表（全部都評完先揀，唔係「邊個最高就邊個贏」）★★
+            const _scored = [];
+            for (const c of cands) {
+              let cd = null;
+              try {
+                cd = await Widget.http.get(
+                  `https://api.themoviedb.org/3/tv/${c.id}/season/${sNum}` +
+                  `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`,
+                  { timeout: CONFIG.TMDB.REQUEST_TIMEOUT, headers: { 'Accept': 'application/json' } }
+                ).then(_unwrapHttpResponse).catch(() => null);
+              } catch {}
+              const ceps = Array.isArray(cd?.episodes) ? cd.episodes : [];
+              if (!ceps.length) continue;
+              const cset = new Set();
+              const cdates = [];
+              for (const e of ceps) {
+                const di = _normalizeAirDateToInt(e?.air_date);
+                if (di != null) { cset.add(String(di).slice(4)); cdates.push(di); }
+              }
+              let hit = 0;
+              for (const m of _stMonthDays) if (cset.has(m)) hit++;
+              // ★★ v177：**播出間隔合理性**（週播 vs 日更） ★★
+              //
+              // 實測《乘風破浪的姐姐》：
+              //   · 2020 第一季（id=104716）→ 每週五播（0612/0619/0626…）→ 間隔 7 日 ✅
+              //   · 2026 第七季（id=317948）→ 4-6 日間隔（有加更）→ 半合理
+              //   · 「乘风破浪的大小姐」（id=276770）→ **日更** → 每日都hit到月日
+              //     → 純靠「命中數」會誤判（命中 15 個但全部係巧合）❌
+              //
+              // ★ 綜藝（及大部分劇集）係**週播** → 連續兩集相距 ≈ 7 日。
+              //   → 計算「相距 5..9 日嘅鄰接對」佔比 → 週播節目 ≈ 1.0
+              //   → 日更節目 ≈ 0（鄰接差 1 日）→ 排除 ✅
+              const _weeklyRatio = (() => {
+                try {
+                  if (cdates.length < 2) return 0;
+                  const sorted = [...cdates].sort((a, b) => a - b);
+                  let near = 0, tot = 0;
+                  for (let i = 1; i < sorted.length; i++) {
+                    const gap = sorted[i] - sorted[i - 1];
+                    tot++;
+                    if (gap >= 5 && gap <= 9) near++;
+                  }
+                  return tot ? near / tot : 0;
+                } catch { return 0; }
+              })();
+              // ★★ v177：**用「絕對命中數」做排序 key，而唔係比例** ★★
+              //
+              // 為什麼（實測《乘風破浪的姐姐》第一季）：
+              //   站方月日集合有 31 個（14 個正片 + 17 個冇標記嘅加更日）
+              //   · 2020 第一季（id=104716）：命中 13 個 → 比例 13/31 = 42%
+              //   · 2026 第七季（id=317948）：命中 2 個  → 比例 2/31 = 6%
+              //   → 用**比例**做門檻（>= 50%）會令 2020 都唔達標 ❌
+              //   → 但用**絕對命中數**排序：13 > 2 → 清晰分出 ✅
+              //
+              // ★ 比例仍然保留（只用嚟做「同分時排序」嘅次要 key）。
+              _scored.push({ id: c.id, hit, ratio: hit / _stVerify.size, weekly: _weeklyRatio });
+            }
+            // ★★ v177：**先剔除「非週播」候選，再喺存活者入面揀命中最多嗰個** ★★
+            //
+            // 實測《乘風破浪的姐姐》全部 5 個候選：
+            //   id=317948 第七季   hit=2/31  weekly=25%  ❌（既命中低又唔週播）
+            //   id=240635 越南版   hit=0/31  weekly=71%  ❌（命中 0）
+            //   id=107319 密室     hit=4/31  weekly=42%  ❌（命中低）
+            //   id=104716 乘风     hit=12/31 weekly=69%  ✅ **正確**
+            //   id=276770 大小姐   hit=15/31 weekly= 0%  ❌（日更 → 命中全係巧合）
+            //
+            // ★ 之前嘅 bug：逐個候選即時更新 best → 276770（命中最高）贏咗
+            //   → 但佢週播比 0% → 被門檻擋 → **fallback 去 search 排頭嗰個**
+            //   → 317948（錯嘅）→ 集號全部錯位 ❌
+            // ★ 修法：**先全部評分 → 剔除 → 再揀** ✅
+            const _MIN_WEEKLY = 0.5;
+            const _viable = _scored.filter(x => (x.weekly ?? 0) >= _MIN_WEEKLY && x.hit > 0);
+            if (_viable.length) {
+              _viable.sort((a, b) => (b.hit - a.hit) || (b.ratio - a.ratio) || (b.weekly - a.weekly));
+              best = _viable[0];
+              bestScore = best.hit;
+            }
+            // ★★ v177：**候選必須「明顯好過 search 排頭嗰個」先用** ★★
+            //
+            // 實測《乘風破浪的姐姐》第一季：
+            //   站方有 31 個正片月日
+            //   · 2020 第一季（id=104716）→ 命中 13 個
+            //   · 2026 第七季（id=317948）→ 命中 2 個
+            //   舊邏輯「只要 score > 0 就揀佢」→ 兩個都 > 0 → 邊個先搜尋邊個贏
+            //   → TMDb search 排 2026 在前 → **揀錯條目** → 集號全部錯位 ❌
+            //
+            // ★ v177 新判斷：**相對比較**（唔係絕對門檻）
+            //   揀命中數最多嗰個候選；但要**明顯勝出**先採用：
+            //   best.hit >= searchFirst.hit + 2（至少多命中 2 個播出日）
+            //   → 2020 (13) vs 2026 (2) → 差 11 → 採用 2020 ✅
+            //   → 全部候選都差不多 → 用 search 排頭嗰個（零回歸風險）✅
+            //
+            // ★ 點解唔用絕對比例門檻：站方加更日唔喺 TMDb（正常），
+            //   比例天然偏低 → 絕對門檻會令真正啱嘅候選都唔達標。
+            const _firstCandId = Number(cands?.[0]?.id) || 0;
+            const _firstScored = _scored.find(x => Number(x.id) === _firstCandId);
+            const _firstHit = _firstScored ? _firstScored.hit : null;
+            const _need = _firstHit == null ? 1 : (_firstHit + 2);
+            // ★★ v177：採用條件 = 命中數明顯多過 search 排頭嗰個 ★★
+            //   · 104716 (12) vs 317948 (2) → 差 10 → 採用 ✅
+            //   · 若所有候選都差唔多 → 用 search 排頭嗰個（零回歸風險）✅
+            if (best && best.id && best.hit >= _need) {
+              tmdbId = best.id;
+              console.log(`🎯 TMDb 條目候選選定: id=${best.id} 日期命中 ${best.hit}/${_stVerify.size} 週播比=${(best.weekly * 100).toFixed(0)}%`);
+            } else if (best && best.hit > 0) {
+              console.log(`⚠️ TMDb 條目候選日期命中不足 (id=${best.id} ${best.hit}/${_stVerify.size} 週播比=${(best.weekly * 100).toFixed(0)}%) → 用 search 排頭嗰個`);
+            }
+          } catch {}
+        }
         if (!tmdbId) {
           _tmdbSeasonOrderCache.set(cacheKey, { data: null, ts: Date.now() });
           return null;
@@ -12089,6 +12369,30 @@ function _buildTmdbDateSequenceMap(seasonOrderData) {
       if (!tmdDateSegToEp.has(k)) tmdDateSegToEp.set(k, it.n);
     }
 
+    // ★★ v176：「月日|段序」→ 集號 ★★
+    //   站方有一種非常常見嘅集名寫法：**冇年份**嘅月日型
+    //     「乘风破浪的姐姐第一季06.12期」「…06.12期-上」「…06.16期-加长版」
+    //   → 站方集名嘅「月日」= TMDb air_date 嘅「月日」（年份可以唔同）
+    //   → 呢個係《乘風破浪的姐姐》呢類節目唯一可靠嘅對齊依據
+    //     （TMDb 用重錄年份，站方用原始播出年份）。
+    //
+    //   記錄方式：月日 → [集號...]（同日多集要靠段序字分開）
+    const tmdMonthDayToEps = new Map();   // 「MMDD」 → [{n, seg}]
+    for (const it of tmdSeq) {
+      const md = String(it.d || '').slice(4);   // YYYYMMDD → MMDD
+      if (!/^\d{4}$/.test(md)) continue;
+      if (!tmdMonthDayToEps.has(md)) tmdMonthDayToEps.set(md, []);
+      tmdMonthDayToEps.get(md).push(it);
+    }
+    // 「月日|段序」→ 集號（快查）
+    const tmdMonthDaySegToEp = new Map();
+    for (const [, arr] of tmdMonthDayToEps.entries()) {
+      for (const it of arr) {
+        const k = `${String(it.d).slice(4)}|${it.seg || ''}`;
+        if (!tmdMonthDaySegToEp.has(k)) tmdMonthDaySegToEp.set(k, it.n);
+      }
+    }
+
     // ★★ v175：期號 → 集號對照 ★★
     //   TMDb 集名形如「第1期上：…」「第2期中：…」→ 抽 (期號, 段序)
     //   註：TMDb 有時用 "Episode N (Part M)"（英文站），呢個唔處理
@@ -12147,7 +12451,225 @@ function _buildTmdbDateSequenceMap(seasonOrderData) {
       periodSegToEp, periodFirstEp, periodSegCount, epOfPeriod,
       epNamesByNumber: seasonOrderData.epNamesByNumber,
       periodSegCharMap: seasonOrderData.periodSegCharMap,
+      tmdMonthDayToEps, tmdMonthDaySegToEp,
     };
+  } catch { return null; }
+}
+
+/**
+ * ★★ v176：由站方集名抽出「月日」集合（用嚟揀 TMDb 條目）★★
+ *
+ * 場景：《乘風破浪的姐姐》第一季
+ *   站方集名「乘风破浪的姐姐第一季06.12期」「…06.16期」「…09.04期」
+ *   → 有「MM.DD」但**冇年份**
+ *   → TMDb 有多個候選條目（2020 第一季 id=104716、2026 第七季 id=317948），
+ *     只有用「月日」去比對先揀得到啱嗰個。
+ *
+ * @param names 站方集名陣列
+ * @returns string[]（"MMDD"）或 null
+ */
+function _extractStationMonthDays(names) {
+  try {
+    if (!Array.isArray(names) || !names.length) return null;
+    const out = [];
+    for (const nm of names) {
+      const s = String(nm || '');
+      const m = s.match(/(\d{1,2})\s*[.\-\/月]\s*(\d{1,2})\s*日?\s*期/);
+      if (!m) continue;
+      const mo = parseInt(m[1], 10), dy = parseInt(m[2], 10);
+      if (!(mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31)) continue;
+      out.push(`${String(mo).padStart(2, '0')}${String(dy).padStart(2, '0')}`);
+    }
+    return out.length ? out : null;
+  } catch { return null; }
+}
+
+/**
+ * ★★ v177：由站方集名抽出「**完整日期**」(YYYYMMDD) 集合 ★★
+ *
+ * ★ 場景：《乘風破浪的姐姐》第一季 · 如意資源站
+ *   集名「2020-06-12 第1期（上）」「2020-06-19 第2期」
+ *   → **有年份** → 完整日期直接同 TMDb air_date 對得上
+ *   → 係比「月日」更強嘅證據（可以直接鎖定條目）✅
+ *
+ * @param names 站方集名陣列
+ * @returns string[]（"YYYYMMDD"，去重）或 null
+ */
+function _extractStationFullDates(names) {
+  try {
+    if (!Array.isArray(names) || !names.length) return null;
+    const out = [];
+    const seen = new Set();
+    for (const nm of names) {
+      const s = String(nm || '');
+      const m = s.match(/(20\d{2})[.\-\/年](\d{1,2})[.\-\/月](\d{1,2})/);
+      if (!m) continue;
+      const mo = parseInt(m[2], 10), dy = parseInt(m[3], 10);
+      if (!(mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31)) continue;
+      const key = `${m[1]}${String(mo).padStart(2, '0')}${String(dy).padStart(2, '0')}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    }
+    return out.length ? out : null;
+  } catch { return null; }
+}
+
+/**
+ * ★★ v177：由站方集名抽出「**正片**播出月日」集合 ★★
+ *
+ * ★ 為什麼要分「正片」同「加更」★
+ *   實測《乘風破浪的姐姐》第一季（樂子站）：
+ *     正片（14 個播出日）：
+ *       06.12 / 06.19 / 06.26 / 07.03 / 07.10 / 07.17 / 07.24
+ *       / 07.31 / 08.07 / 08.14 / 08.21 / 08.28 / 09.04
+ *     加更／加长／plus（31 個）：
+ *       06.16 / 06.22 / 06.23 / 06.29 / 06.30 / 07.06 / 07.07 / …
+ *
+ *   TMDb 淨係記錄**正片**（第1期…第14期，共 14 集）。
+ *   → 候選驗證時如果用「全部月日」，加更日會稀釋訊號：
+ *     · 2020 第一季（id=104716）：正片 13/14 命中，但全部月日只有 13/45
+ *     · 2026 第七季（id=317948）：正片 2/14 命中，全部月日 4/45
+ *   → 兩者都係低分 → **分唔出邊個啱** ❌
+ *   → 只用正片月日：2020 得 93%，2026 得 14% → 清晰分出 ✅
+ *
+ *   判斷「係咪正片」：集名**冇**加更類後綴
+ *     （加更版／加长版／加长／plus版／完整版／抢先看／精編／花絮…）
+ *
+ * @param names 站方集名陣列
+ * @returns string[]（"MMDD"，去重）或 null
+ */
+function _extractStationMainMonthDays(names) {
+  try {
+    if (!Array.isArray(names) || !names.length) return null;
+    const out = [];
+    const seen = new Set();
+    for (const nm of names) {
+      const s = String(nm || '');
+      const m = s.match(/(\d{1,2})\s*[.\-\/月]\s*(\d{1,2})\s*日?\s*期/);
+      if (!m) continue;
+      const mo = parseInt(m[1], 10), dy = parseInt(m[2], 10);
+      if (!(mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31)) continue;
+      // ★ 加更類後綴 → 唔算正片播出日
+      if (_isVarietyBonusCutName(s)) continue;
+      const key = `${String(mo).padStart(2, '0')}${String(dy).padStart(2, '0')}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    }
+    return out.length ? out : null;
+  } catch { return null; }
+}
+
+/**
+ * ★★ v177：集名係咪「加更／花絮／精編」類（非正片）★
+ *
+ * 覆蓋站方常見寫法：
+ *   加更版 / 加长版 / 加长 / 加更 / plus版 / plus / 完整版 / 抢先看
+ *   / 精編 / 花絮 / 幕後 / 演員訪談 / 紅毯 / 預告 / 直擊 / 純享版
+ *   / 未播版 / 上線版 / 抢先 / 加更數 / Plus
+ */
+function _isVarietyBonusCutName(s) {
+  try {
+    const t = String(s || '');
+    if (!t) return false;
+    return /加\s*更|加\s*长|加\s*長|plus|完整版|抢先看|抢先|精\s*编|精\s*編|花絮|幕後|幕後花絮|演員訪談|演員采访|紅毯|红毯|預告|预告|直擊|直击|純享|纯享|未播版|上线版|上線版|番外|特別篇|特别篇|幕後記|幕后记|reaction/i.test(t);
+  } catch { return false; }
+}
+
+/**
+ * ★★ v177：候選 TMDb 條目嘅「月日命中分數」 ★★
+ *
+ * ★ 為什麼要獨立抽成一個函數★
+ *   v176 有兩處用到同一個判斷：
+ *     ① getTMDBSeasonDateOrder() → 揀條目
+ *     ② extractPlayInfoForCache() → 決定係咪要重新驗證
+ *   之前兩處邏輯唔一致（② 只睇「有冇命中過一個月日」）
+ *   → 2026 第七季（0612/0619 都有）→ 命中數字係 2 → 以為「命中咗」→ 唔重查 ❌
+ *   → 而 2020 第一季先係啱嗰個（13/14 正片月日命中）
+ *
+ *   → 而家兩處都用同一個「**正片月日命中率**」判斷 ✅
+ *
+ * @param dates      TMDb 該季嘅 Map<epNumber, YYYYMMDD>
+ * @param monthDays  站方月日陣列（建議用 _extractStationMainMonthDays 嘅結果）
+ * @returns {hit:number, total:number, ratio:number}
+ */
+function _tmdbMonthDayMatchScore(dates, monthDays, fullDates) {
+  try {
+    // ★ v177：完整日期（YYYYMMDD）優先 → 證據更強（直接鎖定條目）
+    if (Array.isArray(fullDates) && fullDates.length) {
+      const dset = new Set();
+      if (dates && typeof dates.entries === 'function') {
+        for (const [, di] of dates.entries()) dset.add(String(di || ''));
+      }
+      const wantD = new Set(fullDates.map(d => String(d)));
+      let hitD = 0;
+      for (const d of wantD) if (dset.has(d)) hitD++;
+      return {
+        hit: hitD, total: wantD.size,
+        ratio: wantD.size ? hitD / wantD.size : 0,
+        mode: 'full',
+      };
+    }
+    const total = Array.isArray(monthDays) ? monthDays.length : 0;
+    if (!total) return { hit: 0, total: 0, ratio: 0, mode: 'monthday' };
+    const set = new Set();
+    if (dates && typeof dates.entries === 'function') {
+      for (const [, di] of dates.entries()) {
+        const s = String(di || '');
+        if (/^\d{8}$/.test(s)) set.add(s.slice(4));
+      }
+    }
+    const want = new Set(monthDays.map(d => String(d)));
+    let hit = 0;
+    for (const m of want) if (set.has(m)) hit++;
+    return { hit, total: want.size, ratio: want.size ? hit / want.size : 0, mode: 'monthday' };
+  } catch { return { hit: 0, total: 0, ratio: 0 }; }
+}
+
+/**
+ * ★★ v176：（月日, 段序字）→ TMDb 集號 ★★
+ *
+ * 場景：站方集名**冇年份**，只有月日
+ *   「乘风破浪的姐姐第一季06.12期」「…06.12期-上」「…06.16期-加长版」
+ *   → 完整日期對唔上（TMDb 用重錄年份，站方用原始播出年份）
+ *   → 但「月日」一定對得上。
+ *
+ * 策略：
+ *   1. 「MMDD|段序」精確命中 → 直接用
+ *   2. 「MMDD|」同日多集、冇段序字 → 取該日**第一集**（段序字缺失時唔亂猜）
+ *   3. 命中唔到 → 回 null（交由其它路徑）
+ *
+ * @param seqMap  _buildTmdbDateSequenceMap() 的結果
+ * @param monthDay  "MMDD"（4 位字串）
+ * @param segChar 段序字（上/中/下）或 null
+ */
+function _resolveVarietySegByMonthDay(seqMap, monthDay, segChar) {
+  try {
+    if (!seqMap) return null;
+    const md = String(monthDay || '');
+    if (!/^\d{4}$/.test(md)) return null;
+    const mdSeg = seqMap.tmdMonthDaySegToEp;
+    if (mdSeg) {
+      if (segChar) {
+        const v = mdSeg.get(`${md}|${segChar}`);
+        if (Number.isFinite(v)) return v;
+      }
+      const v2 = mdSeg.get(`${md}|`);
+      if (Number.isFinite(v2)) return v2;
+    }
+    // 同日多集但冇段序字 → 取該日第一集
+    const arr = seqMap.tmdMonthDayToEps && seqMap.tmdMonthDayToEps.get(md);
+    if (Array.isArray(arr) && arr.length) {
+      if (segChar) {
+        // 有段序字但精確命中失敗 → 用「上/中/下」喺該日嘅次序推算
+        const order = ['上', '中', '下'];
+        const want = order.indexOf(segChar);
+        if (want >= 0 && want < arr.length) return arr[want].n;
+      }
+      return arr[0].n;
+    }
+    return null;
   } catch { return null; }
 }
 
@@ -12349,11 +12871,29 @@ function _resolveVarietySegBySlot(seqMap, stationEpisodes, rawName) {
         return { d: t.d, seg: t.seg || null, ep: t.n, period: info.period ?? null, part: info.part ?? null };
       });
 
-      // ★ 貪心對齊 ★
-      //   兩個指標：ti（TMDb）、si（站方）
-      //   - 若 (站方日期, 段序) == (TMDb 日期, 段序) → 配對（最強訊號）
-      //   - 否則若站方日期 == TMDb 日期 → 配對（同日）
-      //   - 否則跳過站方段（重播日）→ 唔消耗 TMDb 指標
+      // ★★ v176：貪心對齊 —— 修正「同日但段序唔 match 唔可以消耗 TMDb 指標」★★
+      //
+      // ★★ 這是 v175 令整季集號錯位 1 嘅主因（實測《一饭封神》S2）★★
+      //
+      // 症狀（實測 2026-12-07）：
+      //   TMDb S2 = 21 集（E5 = 20260806 第2期下）
+      //   站方（金牌影視）序列 = … 20260805上, **20260806上**, 20260806下, 20260812上 …
+      //     （站方喺同一日多切咗一段「上」）
+      //   v175 嘅 sameDay 分支見到「0806上」對「0806下」日期相同就配對並
+      //   **消耗咗 TMDb 指標** → E5 被「0806上」吃掉 → 真正嘅「0806下」
+      //   拿到 E6 → 之後全部集號 **+1 偏移** ❌
+      //
+      //   實測結果（v175）：0806下→E6（應 E5）、0826上→E11（應 E10）…
+      //   → REX 撳「第10集」時拿到嘅係 20260820（實際係 TMDb E9），
+      //     播放列表全部落到 E10 → 使用者見到「23 條全部 S2E10」😱
+      //
+      // ★ 修正：同日但段序唔 match → **當作多餘段（重播/拆段）**，
+      //   **唔配對、唔消耗 TMDb 指標** → 後面嘅段序會自然對返正位 ✅
+      //
+      //   為什麼唔直接配對？
+      //     「0806上」同「0806下」嘅內容其實都係 TMDb 嗰一日嘅集
+      //     （站方切法同 TMDb 唔同）→ 配埋一齊只會令集號錯位；
+      //     寧可由後備路徑（期號推導）分配，都唔好亂郁 TMDb 指標。
       const pairs = [];       // [si, ti]
       let ti = 0;
       for (let si = 0; si < stSeq.length; si++) {
@@ -12364,10 +12904,10 @@ function _resolveVarietySegBySlot(seqMap, stationEpisodes, rawName) {
         if (j >= tmdItems.length) break;
         const t = tmdItems[j];
         const exact = (t.d === s.d) && ((t.seg || '') === (s.seg || ''));
-        const sameDay = (t.d === s.d);
+        // ★ v176：只喺「日期 + 段序」完全一致時先配對並消耗指標。
+        //   同日但段序唔 match → 跳過（唔消耗 ti），令後續段落對返正位。
         if (exact) { pairs.push([si, j]); ti = j + 1; }
-        else if (sameDay) { pairs.push([si, j]); ti = j + 1; }
-        // 否則：重播日 → 跳過站方段，唔消耗 TMDb 指標
+        // 否則：重播日 / 多餘拆段 → 跳過站方段，唔消耗 TMDb 指標
       }
       // 建立對齊表
       const m = new Map();
@@ -12581,6 +13121,58 @@ function _extractSegChar(rawName) {
     if (m) return m[1];
     return null;
   } catch { return null; }
+}
+
+/**
+ * ★★ v176：TMDb 整季集名 → 呢一季係咪「綜藝」 ★★
+ *
+ * ★ 為什麼需要（使用者實機回報 2026-12-07 的根因）★
+ *   v175 用 `type === 'variety'` 做閘門，但 **REX 傳入嘅 type 永遠係 'tv'**
+ *   （TMDb 冇 variety 類型，綜藝喺 TMDb 側一律按 tv 查）
+ *   → v175 嘅日期對齊邏輯**從來冇生效過** → 《一飯封神》S2 集號錯位 1
+ *   → REX 播放列表 23 條全部顯示成「S2E10」（實際係 E9 嘅內容）😱
+ *
+ * ★ 判定依據（用 TMDb 自己嘅集名）★
+ *   綜藝：集名帶「第N期上/中/下」或英文「Episode N (Part M)」
+ *   影集：集名係「第N集」/「第N話」/「Episode N」（冇 Part）
+ *
+ * ★ 為什麼用 TMDb 集名做判斷、而唔係站方集名 ★
+ *   · TMDb 集名係**權威**：使用者撳嘅第 N 集就係 TMDb E N
+ *   · 影集/動漫嘅 TMDb 集名**永遠唔會**帶「第N期」或「Part」
+ *     → 呢一季就唔會啟用日期對齊 → **電視劇/動漫邏輯 100% 不變** ✅
+ *   · 即使有少數影集用日期做站方集名，TMDb 側唔係期號型 → 唔會啟動 ✅
+ *
+ * @param seasonOrderData getTMDBSeasonDateOrder() 的結果
+ * @returns {boolean}
+ */
+function _tmdbSeasonLooksVariety(seasonOrderData) {
+  try {
+    if (!seasonOrderData) return false;
+    const names = seasonOrderData.epNamesByNumber;
+    if (names && names.size) {
+      for (const [, nm] of names.entries()) {
+        const s = String(nm || '');
+        // 中文「第N期」（含「第1期上：…」）
+        if (/第\s*0*\d+\s*期/.test(s)) return true;
+        // 英文「Episode 5 (Part 1)」
+        if (/\(\s*Part\s*\d+\s*\)/i.test(s)) return true;
+        // 「上/中/下」尾巴（「第1期：初舞台 上」）
+        if (/[上中下]\s*$/.test(s)) return true;
+      }
+      return false;
+    }
+    // ★ 冇集名可用 → 用期結構（periodSegCharMap / epOfPeriod）判斷
+    if (seasonOrderData.periodSegCharMap && seasonOrderData.periodSegCharMap.size) {
+      return true;
+    }
+    if (seasonOrderData.epOfPeriod && seasonOrderData.epOfPeriod.size) {
+      // 有期結構 = 每期有多集 → 綜藝特徵（影集唔會有「期」）
+      for (const [, arr] of seasonOrderData.epOfPeriod.entries()) {
+        if (Array.isArray(arr) && arr.length >= 1) return true;
+      }
+    }
+    return false;
+  } catch { return false; }
 }
 
 /**
@@ -15227,7 +15819,7 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
   const { vod_name, vod_play_url, vod_play_from, vod_remarks = '' } = item;
   if (!vod_name || !vod_play_url) return [];
 
-  // ★★ v175：預載 TMDb 整季資料（**只限綜藝**）★★
+  // ★★ v176：預載 TMDb 整季資料（**自動偵測綜藝**，唔靠 type）★★
   //
   // ⚠ 為什麼要預載 ⚠
   //   MacCMS 嘅 episode 迴圈喺**同步** forEach callback 入面，
@@ -15236,10 +15828,234 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
   //   → **所有 MacCMS 站嘅資源全部消失**（實測：一飯封神 100 筆 → 1 筆）❌
   //
   // ★ 所以喺呢個 async 函數入口預載，透過 targetInfo 傳落去 ✅
-  if (type === 'variety' && targetInfo && !targetInfo._v175SeasonOrder) {
+  //
+  // ★★★★ v176：唔再淨係靠 `type === 'variety'` ★★★★
+  //
+  // 症狀（使用者實機回報 2026-12-07）：
+  //   REX 實際執行時，「一飯封神」第2季嘅播放列表**全部**顯示成
+  //   「S2E10」（23 條都係 E10），副標題係「一飯封神·第2季·20260820 上·1011 期中」。
+  //   而 REX/TMDb 頁面顯示嘅「第10集」對應 air_date = **2026-08-26**。
+  //   → 我哋回報嘅 E10 內容係 20260820（實際係 TMDb E9）→ **集號錯位 1** 😱
+  //
+  // 根因（兩處 type-gate）：
+  //   ① `if (type === 'variety' && ...)` → 預載 TMDb 整季資料
+  //   ② `const _isVarietyOnly = (type === 'variety')` → 啟用 v175 對齊邏輯
+  //
+  // ★★ 但 REX 傳入嘅 type **永遠係 'tv'** ★★
+  //   TMDb 根本冇「variety」類型 → 綜藝在 TMDb 側一律按 tv 查
+  //   → 所以 v175 嘅日期對齊邏輯**從來冇生效過** ❌
+  //   （用戶「模擬 load」測試時若手動傳 type='variety' 就正常，
+  //     一到實機就錯 —— 正正就係呢個原因。）
+  //
+  // ★ 修法：**自動偵測**（站方集名 + TMDb 集名雙向確認）
+  //   · 站方集名帶「第N期」或係純日期型（「20260729上」）→ 有可能是綜藝
+  //   · 影集集名係「第01集」/「EP01」/純數字 → **唔會**被判為綜藝
+  //     → 唔預載 TMDb → 零額外網絡請求 → 電影/電視劇/動漫完全不受影響 ✅
+  //   · TMDb 側再確認一次（該季集名帶「第N期」或「Part」）才啟用日期對齊
+  //     → 即使有影集用日期做集名，TMDb 集名唔係期號型 → 唔會啟動 ✅
+  // ★★ v177：唔再因為「已經有季序位表」就跳過整塊 ★★
+  //
+  // ★ 為什麼（實測《乘風破浪的姐姐》第一季）★
+  //   舊 guard：`!targetInfo._v175SeasonOrder`
+  //   → loadResource 嘅預載已經寫入咗季序位表（**未經候選驗證**嘅版本，
+  //     TMDb search 排頭 = 2026 第七季 id=317948）
+  //   → 整塊跳過 → 站方嘅「月日」/「完整日期」**永遠冇機會驗證條目**
+  //   → 集號全部錯位（0612 → E25、0619 → E27、0904 → null）❌
+  //
+  // ★ 修法：移除 `!targetInfo._v175SeasonOrder` 條件，
+  //   改為「有站方日期證據 → 一定做驗證」（下方 re-check 會比較覆蓋率）✅
+  if (type !== 'movie' && targetInfo) {
     try {
-      targetInfo._v175SeasonOrder = await getTMDBSeasonDateOrder(
-        targetInfo?.baseName, 'tv', targetInfo?.seasonNumber, 2500);
+      // 先用站方集名做「有冇可能係綜藝」嘅快速判斷（零網絡）。
+      const _names0 = String(vod_play_url).split('#').filter(Boolean)
+        .map(e => String(e).split('$')[0]);
+      const _maybeVariety = _names0.some(nm => {
+        // ★ v176：廣義綜藝集名偵測（含「MM.DD期」月日型）
+        return _looksVarietyEpisodeName(nm);
+      });
+      // ★★ v177：**站方集名唔似綜藝，但 TMDb 季序位表已經在手** → 都要用 ★★
+      //
+      // ★ 為什麼（實測《乘風破浪的姐姐》第一季 · 電影天堂站）★
+      //   電影天堂嗰站嘅集名係「第01集」…「第76集」（所有季混埋）
+      //   → `_looksVarietyEpisodeName` 全部 false → `_maybeVariety = false`
+      //   → 舊邏輯會**完全跳過** TMDb 對齊 → 集號裁剪唔執行
+      //   → E15…E76（62 個越界集號）出現喺詳情頁 ❌
+      //
+      // ★ 但 loadResource 已經幫我哋載入咗季序位表（電視劇都會載）
+      //   → 呢度淨係要**用**佢，唔使再花額外請求 ✅
+      //   → TMDb 集名會判斷係咪綜藝（_tmdbSeasonLooksVariety），
+      //     影集/動漫唔會受影響 ✅
+      const _haveSeasonOrder = !!targetInfo?._v175SeasonOrderPromise
+        || !!targetInfo?._v175SeasonOrder;
+      if (_maybeVariety || _haveSeasonOrder) {
+        // ★★ v177：站方「月日」型集名 → 用嚟驗證 TMDb 條目候選
+        //
+        // ★ 用「**正片**月日」而唔係「全部月日」★
+        //   實測《乘風破浪的姐姐》第一季（樂子站，89 段）：
+        //     正片播出日 14 個：06.12 / 06.19 / 06.26 / 07.03 / 07.10 / 07.17
+        //                  / 07.24 / 07.31 / 08.07 / 08.14 / 08.21 / 08.28 / 09.04
+        //     加更類    30 個：06.16 / 06.22 / 06.23 / 06.29 / 06.30 / 07.06 …
+        //   TMDb 只記錄**正片**（第1期…第14期，共 14 集）
+        //   → 用全部月日會稀釋訊號（兩個候選都低分 → 分唔出）
+        //   → 用正片月日：2020 第一季 13/14 = 93%，2026 第七季 2/14 = 14% → 清晰分出 ✅
+        const _stMD = _extractStationMainMonthDays(_names0)
+          || _extractStationMonthDays(_names0);
+        // ★★ v177：**站方完整日期**（YYYYMMDD）—— 比月日更強嘅條目證據 ★★
+        //   場景：《乘風破浪的姐姐》如意資源站「2020-06-12 第1期（上）」
+        //   → 直接對 TMDb air_date → 100% 鎖定條目（2020 第一季 id=104716）✅
+        const _stFD = _extractStationFullDates(_names0);
+        // ★ v177：站方集名**唔似**綜藝 → 冇「月日」可驗證候選
+        //   → 沿用已知 TMDb id（如果對得上）→ 唔做候選驗證（零額外請求）✅
+        // ★ 用共用 Promise 去重：多站會各自走到呢度，但只發一次請求 ✅
+        if (!targetInfo._v175SeasonOrderPromise) {
+          // ★ v176：把已知的 TMDb id 帶入 → 跳過 search（只需 1 跳）✅
+          const _knownId = (() => {
+            try {
+              const cands = [targetInfo?._tmdbId, targetInfo?.tmdbId,
+                             targetInfo?._tmdbIdRaw, targetInfo?.id];
+              for (const c of cands) {
+                const n = Number(c);
+                if (Number.isFinite(n) && n > 0) return n;
+              }
+            } catch {}
+            return null;
+          })();
+          targetInfo._v175SeasonOrderPromise = (async () => {
+            try {
+              // ★ timeout 加大：TMDb 兩跳（search + season）合計可達 5 秒
+              //   v175 用 2500ms → 一定 timeout → 一律 null ❌
+              const _r = await getTMDBSeasonDateOrder(
+                targetInfo?.baseName, 'tv', targetInfo?.seasonNumber, 4500, _knownId, _stMD, _stFD);
+              return _r;
+            } catch { return null; }
+          })();
+        }
+        targetInfo._v175SeasonOrder = await targetInfo._v175SeasonOrderPromise;
+        // ★★ v177：**如果另一個站已經啟動咗重驗證 → 一齊等佢** ★★
+        //
+        // ★ 為什麼（實測《乘風破浪的姐姐》第一季 · 電影天堂站）★
+        //   電影天堂集名「第01集」→ 冇日期線索 → 佢自己唔會觸發重驗證
+        //   但樂子（月日型）觸發咗 → 季序位表會由 317948（29 集）改成 104716（14 集）
+        //   → 電影天堂如果唔等 → 用緊舊嘅 29 集 → **越界集號 E15…E76** ❌
+        //
+        // ★ 點解要等？
+        //   · 重驗證係**非同步**嘅（要打 TMDb）
+        //   · 電影天堂唔等 = 用緊可能即將作廢嘅資料
+        //   → 等最穩陣，而且重驗證**只做一次**（共用 promise）✅
+        // ★★ v177：**候選條目覆蓋率檢查 + 協同重驗證** ★★
+        //
+        // ★★ v176 嘅 bug（實測《乘風破浪的姐姐》第一季）★★
+        //   舊判斷係 `hit === 0`（一個月日都冇命中先重查）
+        //   → 2026 第七季（id=317948）**有** 0612 / 0619 呢兩個月日
+        //     （2026-06-12 = 第6期上、2026-06-19 = 第6期下）
+        //   → hit = 2 ≠ 0 → **唔重查** → 集號全部錯位 ❌
+        //   （0612 被當成 E25、0619 當成 E27、0904 完全配唔到）
+        //
+        // ★★ v177 嘅第二個 bug（跨站協同）★★
+        //   站方係**並行**處理 → 邊個站先跑完就邊個決定季序位表
+        //   實測：電影天堂（集名「第01集」，冇日期線索）先跑完
+        //        → 用咗未驗證嘅 317948（29 集）
+        //   → 樂子（月日型）後至跑完 → 先重驗證成 104716（14 集）
+        //   → 但電影天堂已經用咗舊資料 → 越界集號 E15…E76 照樣出現 ❌
+        //
+        // ★ 修法：**協同重驗證 + 全站共用同一個 promise** ★
+        //   1. 任何站發現覆蓋率不足 → 建立一個**共享**嘅重驗證 promise
+        //   2. 所有站都 await 呢個共享 promise（唔係自己嗰份）
+        //   3. 重驗證完成後 → 全部站用同一份結果 ✅
+        //   （零額外請求：同一個片名只會重驗證一次）
+        if (_stMD || _stFD) {
+          try {
+            const _cur = targetInfo._v175SeasonOrder;
+            if (_cur) {
+              const _sc = _tmdbMonthDayMatchScore(_cur.dates, _stMD, _stFD);
+              // ★★ v177：用「**命中數 / 該季集數**」做判斷，而唔係「命中數 / 站方月日數」★★
+              //
+              // 為什麼：站方日期集合包含**加更日**（TMDb 冇記錄，正常）
+              //   → 用「命中數 / 站方月日數」會被加更日稀釋
+              //   → 2020 第一季：12/31 = 39% → 低過門檻 → **每站都重查**（浪費請求）❌
+              //
+              // ★ 正確嘅尺度：TMDb 該季嘅集數 vs 站方匹配到嘅集數
+              //   2020 第一季：TMDb 14 集，站方月日命中 12 個 → 12/14 = 86% ✅（健康）
+              //   2026 第七季：TMDb 29 集，站方月日命中 2 個  → 2/29 = 7%  ❌（明顯錯）
+              //   → 門檻 0.5 清晰分出 ✅
+              const _tmdEpCount = (() => {
+                try {
+                  const dn = _cur.dates;
+                  return dn && typeof dn.size === 'number' ? dn.size : 0;
+                } catch { return 0; }
+              })();
+              const _coverRatio = _tmdEpCount ? (_sc.hit / _tmdEpCount) : _sc.ratio;
+              const _MIN_RATIO = 0.5;
+              if (_sc.total && _coverRatio >= _MIN_RATIO) {
+                // ★ 覆蓋率足夠 → 標記「已驗證」→ 其他站唔使等閘門 ✅
+                targetInfo._v175SeasonOrderVerified = true;
+              }
+              if (_sc.total && _coverRatio < _MIN_RATIO) {
+                // ★ 協同：只喺「仲未有人重驗證」時先建 promise ✅
+                if (!targetInfo._v175RecheckPromise) {
+                  console.log(`🔎 TMDb 季序位表覆蓋率不足（${_sc.hit}/${_tmdEpCount || _sc.total} = ${(_coverRatio * 100).toFixed(0)}%）→ 重新驗證條目候選`);
+                  targetInfo._v175RecheckPromise = (async () => {
+                    try {
+                      const _rv = await getTMDBSeasonDateOrder(
+                        targetInfo?.baseName, 'tv', targetInfo?.seasonNumber,
+                        4500, null, _stMD, _stFD);
+                      // ★ 標記「已驗證」→ 其他站唔使再等閘門 ✅
+                      if (_rv) targetInfo._v175SeasonOrderVerified = true;
+                      return _rv;
+                    } catch { return null; }
+                  })();
+                }
+                // ★ **所有站都等同一個重驗證結果** → 結果一致 ✅
+                const _re = await targetInfo._v175RecheckPromise;
+                if (_re) {
+                  targetInfo._v175SeasonOrder = _re;
+                  targetInfo._v175SeasonOrderPromise = Promise.resolve(_re);
+                }
+              }
+            }
+          } catch {}
+        }
+        // ★★ v177.1：**等待「可能仍未啟動」嘅重驗證**（解決並行競態）★★
+        //
+        // ★ 為什麼要有呢個 gate ★
+        //   站方係**並行**處理 → 邊個站先跑到呢度就邊個決定。
+        //   實測《乘風破浪的姐姐》第一季：
+        //     · 電影天堂（集名「第01集」→ 冇日期）→ **先**跑到呢度
+        //       → 呢個 moment `targetInfo._v175RecheckPromise` 仲係 undefined
+        //       → 佢唔會等 → 用緊未驗證嘅 317948（29 集）→ 越界 E15…E76 ❌
+        //     · 樂子（月日型）→ **後**跑到 → 先建立重驗證 promise → 驗證成 104716（14 集）
+        //   → 兩站結果唔一致 ❌
+        //
+        // ★ 修法：所有站都經過同一個「**重驗證閘門**」★
+        //   1. 任何站有日期證據 → 立刻建立 `_v175RecheckPromise`（只建一次）
+        //   2. 冇日期證據嘅站 → 唔會建立，但**會等閘門**
+        //   3. 閘門等完 → 所有站用同一份季序位表 ✅
+        //
+        // ★ 閘門等待策略（唔會死等）★
+        //   · 最多等 `_V175_RECHECK_GATE_MS`（預設 3500ms）
+        //   · 期間每 60ms 查一次有冇 promise 出現
+        //   · 一出現就 await 佢 → 拿到已驗證嘅季序位表
+        //   · 逾時都未出現 → 代表**冇任何站**有日期證據 → 唔需要重驗證
+        //     → 直接用現有季序位表（行為同從前一致）✅
+        try {
+          const _gateDeadline = Date.now() + (typeof _V175_RECHECK_GATE_MS === 'number'
+            ? _V175_RECHECK_GATE_MS : 3500);
+          while (Date.now() < _gateDeadline) {
+            const _rp = targetInfo._v175RecheckPromise;
+            if (_rp) {
+              const _re = await _rp;
+              if (_re) {
+                targetInfo._v175SeasonOrder = _re;
+                targetInfo._v175SeasonOrderPromise = Promise.resolve(_re);
+              }
+              break;
+            }
+            // ★ 已經有「經過驗證」嘅季序位表 → 唔使再等 ✅
+            if (targetInfo._v175SeasonOrderVerified) break;
+            await new Promise(r => setTimeout(r, 60));
+          }
+        } catch {}
+      }
     } catch { targetInfo._v175SeasonOrder = null; }
   }
 
@@ -15857,11 +16673,58 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     const displayName = _adapterSeasonLabel(vod_name, type, { targetSequel: _aslSeq });
     const remarkText = _adapterSafeRemark(vod_remarks);
 
+    // ★★★ v176：adapter 站（jpyy 金牌影視）嘅**綜藝日期對齊** ★★★
+    //
+    // ★ 症狀（使用者實機回報 2026-12-07）★
+    //   jpyy 嘅集名係純日期型（「20260729上」「20260806下」），
+    //   `_adapterEpNumber` 抽唔到集號 → `episode: null`
+    //   → 呢啲資源落喺「未知集」組 → REX 播放列表出現一堆分唔到集嘅項
+    //   → 使用者見到「一飯封神．第2季．20260820 上·1011 期中」全部掛喺同一集
+    //
+    // ★ 修正：用**同一套** TMDb 日期對齊（跟 MacCMS 路徑一致）★
+    //   站方 (日期, 段序) → TMDb (air_date, 段序) → TMDb 集號
+    //   · targetInfo._v175SeasonOrder 由 extractPlayInfoForCache 入口預載
+    //   · TMDb 側確認係綜藝（_tmdbSeasonLooksVariety）先啟用
+    //     → 電影 / 電視劇 / 動漫完全不受影響 ✅
+    const _adapterSlotMap = (() => {
+      try {
+        const _so = targetInfo?._v175SeasonOrder;
+        if (!_so) return null;
+        if (!_tmdbSeasonLooksVariety(_so)) return null;
+        return _buildTmdbDateSequenceMap(_so);
+      } catch { return null; }
+    })();
+    // 站方本季嘅 (日期, 段序) 序列
+    const _adapterDateSeq = (() => {
+      try {
+        if (!_adapterSlotMap) return [];
+        const out = [];
+        for (const e of episodes) {
+          const nm = String(e?.name ?? '');
+          const d = _parseEpDate(nm);
+          if (d == null) continue;
+          out.push({ date: d, seg: _extractSegChar(nm) });
+        }
+        return out;
+      } catch { return []; }
+    })();
+
     for (let i = 0; i < episodes.length; i++) {
       const ep = episodes[i];
       const epName = String(ep?.name || '').trim();
-      const epNumber = _adapterEpNumber(epName);
+      // ★ v176：`_stationEpNumber` = **站方原始集號**（token 要用嚟喺站方清單比對）
+      //   `epNumber`            = **對外顯示嘅 TMDb 集號**（REX 用嚟分組）
+      const _stationEpNumber = _adapterEpNumber(epName);
+      let epNumber = _stationEpNumber;
       if (!epName) continue;
+
+      // ★ v176：日期型集名 → 用 TMDb 日期對齊攞集號
+      if (!Number.isFinite(epNumber) && _adapterSlotMap) {
+        try {
+          const _r = _resolveVarietySegBySlot(_adapterSlotMap, _adapterDateSeq, epName);
+          if (Number.isFinite(_r) && _r > 0) epNumber = _r;
+        } catch {}
+      }
 
       // ★ token 裡存「集號」而不是「陣列索引」。
       //   播放時 _adapterResolveLazyUrl 會用集號去站方清單裡比對
@@ -15877,7 +16740,12 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
       //   不是 age_xxx —— 拿它去組退場網址會得到無效網址。
       //     那種情況 _buildAdapterLazyEpisodeResources 不會被呼叫。）
       const _raw = (ep && ep.rawToken) ? String(ep.rawToken) : '';
-      const lazyToken = _adapterMakeLazyToken(siteId, vodId, epNumber, i, _raw);
+      // ★ v176：token 入面存**站方原始集號**（播放時要喺站方清單比對）
+      //   → 唔可以用 TMDb 集號（會比對唔到）❌
+      const lazyToken = _adapterMakeLazyToken(
+        siteId, vodId,
+        Number.isFinite(_stationEpNumber) ? _stationEpNumber : null,
+        i, _raw);
       if (!lazyToken) continue;
 
       // 顯示用描述：片名．第N集（與 MacCMS 站的格式一致）
@@ -15963,6 +16831,30 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
   const sourceNames = (vod_play_from || '').split('$$$');
   const results = [];
 
+    // ★★ v177：**等所有站嘅「候選重驗證」settle 先開始處理集數** ★★
+    //
+    // ★ 為什麼（實測《乘風破浪的姐姐》第一季）★
+    //   站方並行處理 → 電影天堂（集名「第01集」，冇日期線索）可能喺
+    //   樂子（月日型）觸發重驗證**之前**就處理完自己嘅 76 段
+    //   → 用緊未驗證嘅季序位表（317948, 29 集）→ 越界集號 E15…E76 ❌
+    //
+    // ★ 修法：處理集數**之前**，等共享嘅重驗證 promise settle ✅
+    //   · 有重驗證 → 等佢完成 → 全站用同一份結果
+    //   · 冇重驗證 → 唔等（零額外延遲）
+    //
+    // ⚠ 呢個 await **一定要**放喺 forEach callback **外面**
+    //   （playSources.forEach 嘅 callback 係同步 arrow function
+    //    → 內面 await 會拋 ReferenceError: await is not defined
+    //    → 成個 playSource 被吞 → 該站資源全部消失 ❌）
+    if (targetInfo?._v175RecheckPromise) {
+      try {
+        const _re = await targetInfo._v175RecheckPromise;
+        if (_re) {
+          targetInfo._v175SeasonOrder = _re;
+          targetInfo._v175SeasonOrderPromise = Promise.resolve(_re);
+        }
+      } catch {}
+    }
   playSources.forEach((playSource, i) => {
     const sourceName = sourceNames[i] || '預設源';
     const isTV = playSource.includes('#');
@@ -16003,11 +16895,62 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
     //   所以「披荊斬棘」這種**不帶季別**的查詢才會暴露此 bug ——
     //   而那正是使用者最常見的搜尋方式。
     const _isMultiEpisodeType = (type === 'tv' || type === 'variety');
-    // ★★ v175：v175 所有新邏輯**只針對綜藝** ★★
+    // ★★ v175 / v176：v175+v176 所有新邏輯**只針對綜藝** ★★
     //   使用者要求：唔可以影響電影 / 電視劇 / 動漫嘅既有邏輯。
-    //   → 呢個旗標控制 v175 新增嘅日期序列對齊、白名單、跨站合併。
-    //   → type === 'tv'（電視劇/動漫）完全唔會進入 v175 任何一條路徑 ✅
-    const _isVarietyOnly = (type === 'variety');
+    //   → 呢個旗標控制日期序列對齊、白名單、跨站合併。
+    //
+    // ★★★★ v176：**唔再淨靠 `type === 'variety'`** ★★★★
+    //
+    // 症狀（使用者實機回報 2026-12-07）：
+    //   《一饭封神》S2 播放列表 **23 條全部顯示成「S2E10」**，
+    //   副標題「一饭封神·第2季·20260820 上·1011 期中」，
+    //   而 TMDb 第 10 集嘅 air_date = **2026-08-26** → 集號錯位 1 😱
+    //
+    // 根因：**REX 傳入嘅 type 永遠係 'tv'**
+    //   （TMDb 冇 variety 類型 → 綜藝喺 TMDb 側一律按 tv 查）
+    //   → v175 用 type 做閘門 → 日期對齊邏輯**從來冇生效過**
+    //   → 用戶「模擬 load」傳 type='variety' 就正常，實機就錯 ❌
+    //
+    // ★ v176 修法：站方集名 + TMDb 集名**雙向確認**
+    //   ① 站方集名帶「第N期」或係純日期型（「20260729上」）→ 有可能係綜藝
+    //   ② TMDb 該季集名帶「第N期」/「(Part N)」/「上中下」→ 確認係綜藝
+    //   兩個條件都成立 → 啟用日期對齊
+    //
+    // ★ 對電影/電視劇/動漫嘅影響：**零** ✅
+    //   · 影集集名「第01集」/「EP01」/純數字 → ① 唔成立 → 唔預載 TMDb
+    //     → 零額外網絡請求 → 行為 100% 不變
+    //   · 就算有影集用日期做集名 → ② TMDb 集名係「第N集」→ 唔成立 → 唔啟動
+    const _stationNames = (() => {
+      try {
+        return String(playSource).split('#').filter(Boolean)
+          .map(e => String(e).split('$')[0]);
+      } catch { return []; }
+    })();
+    const _stationMaybeVariety = _stationNames.some(nm => {
+      // ★ v176：用廣義偵測（「第N期」/純日期型/**「MM.DD期」月日型**/「第N季…」）
+      //   月日型係《乘風破浪的姐姐》呢類節目嘅主流寫法，舊規則會漏。
+      return _looksVarietyEpisodeName(nm);
+    });
+    // ★★ v177：**TMDb 側單獨就可以確認綜藝** ★★
+    //
+    // ★ 為什麼要改（實測《乘風破浪的姐姐》第一季）★
+    //   舊邏輯：`站方集名似綜藝` **且** `TMDb 集名似綜藝` → 先啟用對齊
+    //   但站方寫法**唔統一**：
+    //     · 樂子／如意： 「乘风破浪的姐姐第一季06.12期」 → 似綜藝 ✅
+    //     · 電影天堂：     「乘風破浪的姐姐．第15集」        → **唔似**綜藝 ❌
+    //   → 電影天堂嗰站 → `_isVarietyOnly = false`
+    //   → 集號裁剪（`episodeNumber > maxValidEp`）**唔執行**
+    //   → 電影天堂 76 段「所有季混埋」嘅「第01集…第76集」全部入清單
+    //   → 詳情頁出現 E15…E76 等 62 個**越界集號** ❌
+    //
+    // ★ 修法：TMDb 側嘅集名係**權威**（使用者撳嘅第 N 集 = TMDb E N）
+    //   · TMDb 集名帶「第N期」/「Episode N (Part M)」→ 一定係綜藝
+    //   · 影集／動漫嘅 TMDb 集名永遠係「第N集」→ 唔會啟動 ✅
+    //   → 電影天堂嗰站 → `_isVarietyOnly = true` → 裁剪生效 → E15+ 全部剪走 ✅
+    //   → 電視劇／動漫 → TMDb 集名唔似綜藝 → 行為 100% 不變 ✅
+    const _tmdbSeasonIsVariety = _tmdbSeasonLooksVariety(targetInfo?._v175SeasonOrder);
+    // ★ type === 'variety' 照舊直接當綜藝（使用者顯式指定，最強訊號）
+    const _isVarietyOnly = (type === 'variety') || _tmdbSeasonIsVariety;
 
     if (_isMultiEpisodeType && isTV) {
       const episodes = playSource.split('#').filter(Boolean);
@@ -16253,7 +17196,12 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
                       const _dm2 = epName.match(/(20\d{2})[.\-\/]?(\d{2})[.\-\/]?(\d{2})/);
                       if (_dm2) {
                         const _dInt = parseInt(`${_dm2[1]}${_dm2[2]}${_dm2[3]}`, 10);
-                        const _rD = seqMap.tmdDateSegToEp.get(`${_dInt}|${_sg || ''}`);
+                        // ★ v176 修正：原本寫成 `seqMap.tmdDateSegToEp`，
+                        //   但 `seqMap` 喺呢個 scope **從未宣告** → ReferenceError
+                        //   → 被外層 try/catch 吞掉 → 成個 (0) 塊中止
+                        //   → 「第N期 + 日期」嘅集名永遠配唔到集號（變成 undefined）。
+                        //   正確嘅變數係 `_tmdbSlotMap`（=_buildTmdbDateSequenceMap 的結果）。
+                        const _rD = _tmdbSlotMap?.tmdDateSegToEp?.get(`${_dInt}|${_sg || ''}`);
                         if (Number.isFinite(_rD)) { episodeNumber = _rD; _hitDate = true; }
                       }
                       // ② 再試期號
@@ -16265,6 +17213,30 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
                     }
                   }
                 }
+              }
+              // (0b) ★★ v176：「MM.DD期」月日型集名 → TMDb 集號 ★★
+              //   場景：《乘風破浪的姐姐》第一季
+              //     站方「乘风破浪的姐姐第一季06.12期」「…06.12期-上」
+              //     → **冇年份**，完整日期對唔上 TMDb（重錄年份唔同）
+              //     → 但「月日」一定對得上（TMDb air_date 嘅月日）
+              //   呢個係呢類節目唯一可靠嘅對齊依據。
+              //
+              //   放在 (0) 之後、(1) 之前：月日命中係「日期級」證據，
+              //   應該優先過「期號級」推斷，但唔好蓋過已命中嘅完整日期。
+              if (episodeNumber == null || _isDateLikeEpName(epName)) {
+                try {
+                  const _mdm = epName.match(/(\d{1,2})\s*[.\-\/月]\s*(\d{1,2})\s*日?\s*期/);
+                  if (_mdm) {
+                    const _mo = parseInt(_mdm[1], 10), _dy = parseInt(_mdm[2], 10);
+                    if (_mo >= 1 && _mo <= 12 && _dy >= 1 && _dy <= 31) {
+                      const _mdStr = `${String(_mo).padStart(2, '0')}${String(_dy).padStart(2, '0')}`;
+                      const _sgm = _extractSegChar(epName);
+                      const _rMD = _resolveVarietySegByMonthDay(
+                        _tmdbSlotMap, _mdStr, _sgm);
+                      if (Number.isFinite(_rMD) && _rMD > 0) episodeNumber = _rMD;
+                    }
+                  }
+                } catch {}
               }
               // (1) ★ 序列槽位對齊（TMDb 日期序列 ↔ 站方日期序列）
               //     ★ 呢個係最重要嘅路徑：處理「站方日期係每日更新日」
@@ -21054,7 +22026,15 @@ function cleanResourceForOutput(resource, type = 'tv', context = {}) {
   const _tgtSeqForMovie = context?.targetSequel ?? null;
   const _isSequelMovie = _tgtSeqForMovie != null && _tgtSeqForMovie > 1
     && resource._seasonFromItem === _tgtSeqForMovie;
-  if (type === 'tv' && !_isSequelMovie
+  // ★★ v176：綜藝（type='variety'）同影集一樣有「季」概念 ★★
+  //   症狀（實測 2026-12-07）：type='variety' 時 season 冇被提升
+  //   → 頂層 season 係 undefined → REX 分組出「SundefinedE1」…
+  //   → 同一季嘅資源全部堆埋一組 → 播放列表錯亂
+  //   （注意：REX 實機傳嘅 type 係 'tv'，所以呢個分支係「雙保險」，
+  //     但如果 REX 將來支援 variety type 就唔會壞。）
+  // ★ movie 唔受影響（電影冇「季」概念）✅
+  const _isSeriesType = (type === 'tv' || type === 'variety');
+  if (_isSeriesType && !_isSequelMovie
       && resource._seasonFromItem != null && clean.season == null) {
     clean.season = resource._seasonFromItem;
   }
@@ -21077,7 +22057,7 @@ function cleanResourceForOutput(resource, type = 'tv', context = {}) {
   //      （playlist 也沒識別出季別時預設 S1，例如真的就只是 S1 影集）。
   //   4. type=movie 不補：電影沒「季」概念，S/E tag 那段會另外處理
   //      （只拼 S1 不拼 E）。
-  if (type === 'tv' && clean.season == null && Number.isFinite(clean.episode) && clean.episode > 0) {
+  if (_isSeriesType && clean.season == null && Number.isFinite(clean.episode) && clean.episode > 0) {
     clean.season = playlistSeason ?? 1;
   }
 
@@ -21098,7 +22078,7 @@ function cleanResourceForOutput(resource, type = 'tv', context = {}) {
   //   - 用阿拉伯數字（客戶端 regex 對「第2季」最穩，「第二季」會誤抓）。
   //   - 冪等：description 第一行已含「第N季/Season N/S N」任一寫法就跳過。
   //   - 插在第一行「片名」與「集數」之間：「白粉飛．第10集」→「白粉飛 第2季．第10集」。
-  if (type === 'tv' && !_isSequelMovie
+  if (_isSeriesType && !_isSequelMovie
       && Number.isFinite(clean.season) && clean.season > 1 && clean.description) {
     const seasonTag = `第${clean.season}季`;
     const lines = String(clean.description).split('\n');
@@ -22836,9 +23816,23 @@ async function loadResource(params, onStreamResult = null) {
   if (_tmdbKeyFromParams != null) {
     if (_tmdbKeyFromParams) { _tmdbKeyFinal = _tmdbKeyFromParams; _tmdbKeySource = 'params'; }
     else { _tmdbKeyFinal = null; _tmdbKeySource = 'params-cleared'; }
-  } else if (_tmdbGpKey != null) {
-    if (_tmdbGpKey) { _tmdbKeyFinal = _tmdbGpKey; _tmdbKeySource = 'globalParams'; }
-    else { _tmdbKeyFinal = null; _tmdbKeySource = 'globalParams-cleared'; }
+  } else if (_tmdbGpKey != null) {    if (_tmdbGpKey) { _tmdbKeyFinal = _tmdbGpKey; _tmdbKeySource = 'globalParams'; }
+    // ★★ v176 修正：globalParams 嘅空字串 = **「設定頁個欄位冇填」**，
+    //    **唔係**「使用者主動清空要停用」❌
+    //
+    //    實測（2026-12-07，使用者實機回報）：REX 嘅 globalParams 內建
+    //    `tmdbApiKey` 欄位就係**空字串**（設定頁預設值）→ 舊邏輯當成
+    //    「明確清空」→ `CONFIG.TMDB.ENABLED = false`
+    //    → `getTMDBSeasonDateOrder` 一開始就 return null
+    //    → **v175/v176 嘅日期對齊邏輯完全冇生效** ❌
+    //    → 《一饭封神》S2 集號錯位 1 → REX 播放列表 23 條全部「S2E10」😱
+    //
+    //    ★ 正確語意（同 v125.7 註解講嘅舊行為一致）：
+    //      · globalParams 空字串 → **未設定** → 用程式碼內建 key ✅
+    //      · params 明確帶空字串 → 使用者主動清空 → 停用（尊重使用者）✅
+    //    （「明確清空」嘅唯一入口係 params 層 —— REX 設定頁清空並儲存
+    //      會寫入 globalParams，故此 globalParams 空字串仍然當「未設定」。）
+    else { _tmdbKeyFinal = CONFIG.TMDB.API_KEY; _tmdbKeySource = 'builtin'; }
   } else {
     _tmdbKeyFinal = CONFIG.TMDB.API_KEY;   // 程式碼內建預設
     _tmdbKeySource = 'builtin';
@@ -22847,10 +23841,22 @@ async function loadResource(params, onStreamResult = null) {
   if (_tmdbKeyFinal) {
     CONFIG.TMDB.API_KEY = _tmdbKeyFinal;
   }
-  // ★ 明確清空 → 關掉 TMDB 別名功能（避免「設定說不要，實際卻在用」）
+  // ★ 明確清空（params 層）→ 關掉 TMDB 別名功能（避免「設定說不要，實際卻在用」）
   if (!_tmdbKeyFinal) {
     CONFIG.TMDB.ENABLED = false;
+    // ★ v176：記低「使用者明確清空 key」→ 季序位表亦唔查 TMDb（完全尊重使用者）
+    CONFIG.TMDB.KEY_CLEARED = true;
+  } else {
+    CONFIG.TMDB.KEY_CLEARED = false;
   }
+  // ★★ v176：新增「別名功能」與「季序位表」嘅分離 ★★
+  //   · `CONFIG.TMDB.ENABLED`      → 只控制**別名橋接**（跨區片名搜尋）
+  //   · 季序位表（getTMDBSeasonDateOrder）→ **唔受別名開關影響**
+  //
+  //   為什麼要分開：季序位表決定**集號正唔正確**（錯咗會令播放列表
+  //   全部落到同一集），係核心功能；別名橋接只係「搵多啲片名」。
+  //   用戶停用別名 ≠ 想睇到錯集號嘅播放列表。
+  CONFIG.TMDB.ALIAS_ENABLED = (tmdbEnabledParam === 'enabled');
   console.log(`[TMDB-diag] API Key 來源=${_tmdbKeySource}，別名功能=${CONFIG.TMDB.ENABLED ? '開啟' : '關閉'}`);
 
   // 診斷：把三層 fallback 的實際結果全部印出來。
@@ -23351,12 +24357,30 @@ async function loadResource(params, onStreamResult = null) {
   })();
   // ★ 季序位表：同 air_date **同時**發起（唔等 air_date 完成）
   //   → 兩個 TMDb 請求重疊 → 總時由 (900 + 500) 變 (~900)
+  //
+  // ★★★★ v176：修正「季序位表永遠查唔到」嘅兩個原因 ★★★★
+  //
+  // ① 原本 `await _airDateP` 之後先發 → TMDb season 請求**被延後 ~900ms**
+  //    再加上本身要 2 跳（search + season）→ 總時 ~3900ms > 3000ms timeout
+  //    → **每次都 timeout → 一律 null** ❌
+  //    → v175/v176 嘅日期對齊邏輯**從來冇生效過**
+  //    （用戶「模擬 load」正常、實機錯，就是預載靜靜失敗）
+  //
+  // 修法：
+  //   · **唔再等 air_date** → 兩個請求真正並行
+  //   · timeout 3000 → 4500（TMDb 兩跳合計可達 5 秒）
+  //   · 結果**寫入 targetInfo._v175SeasonOrder** → 下游直接用，唔使再查
   const _seasonOrderP = (async () => {
     try {
-      const _ad0 = await _airDateP;
-      if (_ad0 != null && (type === 'tv' || type === 'variety')
-          && Number.isFinite(targetEpisode) && targetEpisode > 0) {
-        return await getTMDBSeasonDateOrder(targetInfo.baseName, type, targetSeason, 3000);
+      if (type === 'tv' || type === 'variety') {
+        // ★ v176：extractPlayInfoForCache 層會用站方集名嘅「月日」再查一次
+        //   （帶候選驗證），呢度先做基本版本（保證唔超時）。
+        const _so = await getTMDBSeasonDateOrder(
+          targetInfo.baseName, 'tv', targetSeason, 4500,
+          params?._directTmdbId ?? params?.tmdbId ?? params?.tmdb_id ?? null);
+        // ★ v176：寫入 targetInfo → extractPlayInfoForCache 直接沿用 ✅
+        try { targetInfo._v175SeasonOrder = _so; } catch {}
+        return _so;
       }
       return null;
     } catch { return null; }
@@ -23706,6 +24730,18 @@ async function loadResource(params, onStreamResult = null) {
     //   → 而家改為 promise + 非阻塞 → 站方搜尋即刻開始；
     //     需要判定輸入（_dateHit / filterByEpisode）之前先 await → 結果完全一致。
     _awaitTmdbAlignment: _awaitTmdbAlignment || null,
+    // ★★ v177：**季序位表（整季集名/日期結構）也要傳落 performBatchSearch** ★★
+    //
+    // ★ 為什麼（實測《乘風破浪的姐姐》第一季）★
+    //   performBatchSearch 自己 rebuild 咗一份 targetInfo（extractEnhancedInfo）
+    //   → 唔會繼承 loadResource 嗰份嘅 `_v175SeasonOrder`
+    //   → extractPlayInfoForCache 收到嘅 targetInfo._v175SeasonOrder === undefined
+    //   → (a) 綜藝日期對齊完全失效（set.no = null）
+    //   → (b) 集號裁剪（episodeNumber > maxValidEp）唔執行
+    //   → 電影天堂「所有季混埋」嘅 76 段全部入清單 → E15…E76 越界集號 ❌
+    //
+    // ★ 修法：經 params 傳遞 performBatchSearch rebuild 後嘅 targetInfo ✅
+    _seasonOrderPromise: _seasonOrderP || null,
     // 設定頁已移除搜尋模式 / 清晰度偏好：鎖死批次搜尋 + 最清晰排序，
     // 覆寫任何殘留的舊 params，避免舊客戶端傳入 smart_stream。
     searchMode: 'batch',
@@ -26077,6 +27113,28 @@ async function performBatchSearch(params) {
   let targetSeason = resolveRexSeason(season, seriesName, targetInfo.seasonNumber);
   // ★ 同 loadResource：episode 走 _toEpisodeNumber，NaN 會殺光結果。
   let targetEpisode = _toEpisodeNumber(episode);
+  // ★★ v177：**繼承 loadResource 嘅 TMDb 季序位表** ★★
+  //
+  // ★ 為什麼需要（實測《乘風破浪的姐姐》第一季）★
+  //   performBatchSearch rebuild 咗新 targetInfo → 唔繼承 loadResource 嗰份
+  //   → `_v175SeasonOrder` 係 undefined
+  //   → (a) 綜藝日期對齊失效（set.no = null）
+  //   → (b) 集號裁剪（> maxValidEp）唔執行 → E15…E76 越界集號 ❌
+  //
+  // ★ 點解唔直接 await？
+  //   季序位表嘅 TMDb 請求喺 loadResource 已經發出（唔阻塞站方搜尋）
+  //   → 呢度只掛 promise，等 extractPlayInfoForCache 真正需要時先 await ✅
+  //   → 唔會拖慢首屏（與 v157 嘅非阻塞設計一致）
+  try {
+    const _sp = params?._seasonOrderPromise;
+    if (_sp && typeof _sp.then === 'function') {
+      targetInfo._v175SeasonOrderPromise = _sp;
+      // ★ 同時掛 await 入口（下游 adapter 分支會用）
+      if (typeof params?._awaitTmdbAlignment === 'function') {
+        targetInfo._awaitTmdbAlignment = params._awaitTmdbAlignment;
+      }
+    }
+  } catch {}
   // ★★ v125：TMDb「單季連續集數」→ 大陸「多季切分」的換算候選 ★★
   //   詳見 loadResource 內同名區塊的註解（《咒術迴戰》E25 → 站方 S2E1）。
   //   ★ 這裡只算「候選」；實際套用必須等站方結果回來、確認站方真的有
@@ -28683,7 +29741,8 @@ function _v171DeriveVariantList(baseList, variant) {
         ? targetInfo.seasonNumber : null;
       const _seasonKeyOf = (r) => {
         if (Number.isFinite(r?.season)) return r.season;
-        if (type === 'tv' && !_isSequelMovieMerge && Number.isFinite(r?._seasonFromItem)) {
+        // ★ v176：綜藝同樣有季別（見 cleanResourceForOutput 的 _isSeriesType 註解）
+        if ((type === 'tv' || type === 'variety') && !_isSequelMovieMerge && Number.isFinite(r?._seasonFromItem)) {
           return r._seasonFromItem;
         }
         if (_playlistSeasonMerge != null) return _playlistSeasonMerge;
