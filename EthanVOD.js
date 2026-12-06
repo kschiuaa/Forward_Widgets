@@ -746,6 +746,15 @@ const _stationPeriodMapCache = new Map();
 const _stationDateSeqCache = new Map();
 // ★ 合併「期號對照表」+「日期序列」的最終集號結構（權威）。
 const _combinedPeriodCache = new Map();
+// ★★ v157：跨站「連續集號」對齊表 ★★
+//   key = `${base}|${season}` → { explicitToEp: Map<站方集號, TMDb集號>, votes: Map }
+//
+//   背景：部分站（如樂子《哈哈哈哈哈第一季》「第01集…第23集」、
+//   優質《向往的生活第二季》「第00集…第13集」）完全冇日期、冇期號，
+//   只有連續集號。而 TMDb 嘅編號未必同站方一致
+//   （TMDb E1 可能係「先導片」，站方由「第00集」或「第01集」開始）。
+//   → 用「其他站嘅日期/期號線索」做跨站共識，校準呢啲站嘅偏移。
+const _varietyExplicitAlignCache = new Map();
 
 async function _loadTmdbAliasCacheFromStorage() {
   if (!Widget?.storage?.get) return;
@@ -5808,7 +5817,13 @@ const CONFIG = {
   //   · v161：「只開金牌影視、關晒 MacCMS 站」時，金牌影視唔再完全消失
   //     → 搜尋前嘅「無站可用」判定改為 MacCMS + adapter 兩者都睇
   // ★★★ v167：版本號 +1 → 觸發清除舊 cache（避免舊別名快取干擾）★★★
-  WIDGET_VERSION: 174,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
+  // ★★★ v175：綜藝「TMDb 播出日期白名單」過濾 ★★★
+  //   使用者回報「播放列表有太多不相關的期數」。根因：站方 vod_play_url
+  //   混入 TMDb 根本冇嘅播出日（實測暴風《一饭封神》48 段正片只有 26 段命中）。
+  //   → v175 用 TMDb 整季播出日 + 期號建白名單，剔除噪音段；
+  //     同時用播出日 + 同日序位（「上/中/下」）補回裸日期集名嘅正確集號；
+  //     再加跨站共識校準只有「第01集」嘅站。
+  WIDGET_VERSION: 175,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
   // 從 12000 縮到 9000：搭配 REQUEST_TIMEOUT 4000 + RETRY_ATTEMPTS 1，
@@ -6236,7 +6251,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.5.0",
+  version: "2.6.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -11071,6 +11086,85 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000) 
           byDate.set(di, { count: list.length, order });
         }
         const data = { byDate, dates, periodParts, periodFirst, periodSegCount };
+        // ★★ v157：同日期內「集號 + 段序字」順序表（用嚟對「上/中/下」）★★
+        //   同一日可以有多集（《一飯封神》20250912 = E23/E24/E25 = 上/中/下）。
+        //   站方用「上/中/下」表達同一件事 → 靠這張表把段序字對到該日嘅集號。
+        {
+          const _epSeg = new Map();   // dateInt → [{n, seg}]
+          for (const ep of eps) {
+            const n = Number(ep?.episode_number);
+            if (!Number.isFinite(n) || n < 1) continue;
+            const di = _normalizeAirDateToInt(ep?.air_date);
+            if (di == null) continue;
+            const nm = String(ep?.name ?? '');
+            let seg = null;
+            let m = nm.match(/第\s*\d+\s*期\s*([上中下])/);
+            if (m) seg = m[1];
+            if (!seg) { m = nm.match(/([上中下])\s*[)）]\s*$/); if (m) seg = m[1]; }
+            if (!seg) { m = nm.match(/([上中下])\s*$/); if (m) seg = m[1]; }
+            if (!seg) {
+              // 「第1期上：…」「第1期：…（上）」→ 再試
+              m = nm.match(/第\s*\d+\s*期[：:]\s*([上中下])/);
+              if (m) seg = m[1];
+            }
+            if (!seg) continue;
+            if (!_epSeg.has(di)) _epSeg.set(di, []);
+            _epSeg.get(di).push({ n, seg });
+          }
+          for (const [di, arr] of _epSeg.entries()) {
+            arr.sort((a, b) => a.n - b.n);
+            // 段序字順序：按 Part 序（上=1 中=2 下=3）排
+            const RANK = { '上':1, '中':2, '下':3 };
+            arr.sort((a, b) => (RANK[a.seg] || 9) - (RANK[b.seg] || 9) || a.n - b.n);
+            _epSeg.set(di, arr);
+          }
+          data.epSegOrder = _epSeg;
+        }
+        // ★★ v157：TMDb 「有效集」白名單 ★★
+        //
+        // 問題（實測《一飯封神》S1 / 《日落時分說愛你》S1）：
+        //   站方會塞入**唔喺 TMDb 播出日期清單內**嘅集，例如：
+        //     暴風《一饭封神》48 段正片，只有 26 個日期命中 TMDb，
+        //     其餘 22 段是「20250719 / 20250720 / 20250721 / 20250722 …」
+        //     —— 呢啲係站方自己嘅**衍生/重播**日期，TMDb 根本冇呢集。
+        //   → 使用者喺播放列表見到一堆「不相干嘅期數」。
+        //
+        // 解法：用 TMDb 整季嘅播出日期建立白名單，只保留：
+        //   1. 日期命中 TMDb 嘅集（byDate 有 key）
+        //   2. 期號命中 TMDb 嘅集（periodParts 有 key）
+        // 兩者都唔命中 → 該段係噪音，丟掉。
+        //
+        // ★ 排除佔位集：TMDb 有時編號有缺口（《哈哈哈哈哈》S2 有
+        //   E23 後跳去 E40，而 E40+ 嘅集名係「第 40 集」無描述），
+        //   呢啲佔位集唔應該令白名單變寬。
+        const _validEps = eps.filter(ep => {
+          const n = Number(ep?.episode_number);
+          if (!Number.isFinite(n) || n < 1) return false;
+          const nm = String(ep?.name ?? '').trim();
+          // 佔位集名（「第 40 集」）→ 排除
+          if (/^第\s*\d+\s*集$/.test(nm)) return false;
+          return true;
+        });
+        const validAirDates = new Set();
+        const validPeriods = new Set();
+        for (const ep of _validEps) {
+          const di = _normalizeAirDateToInt(ep?.air_date);
+          if (di != null) validAirDates.add(di);
+          const nm = String(ep?.name ?? '');
+          const pm = nm.match(/第\s*(\d+)\s*期/i) || nm.match(/Episode\s*(\d+)\s*\(\s*Part\s*\d+\s*\)/i);
+          if (pm) {
+            const p = parseInt(pm[1], 10);
+            if (Number.isFinite(p) && p > 0) validPeriods.add(p);
+          }
+        }
+        const validEpNumbers = new Set(_validEps.map(ep => Number(ep?.episode_number)));
+        const validCount = validEpNumbers.size;
+        const maxValidEp = validEpNumbers.size ? Math.max(...validEpNumbers) : 0;
+        data.validAirDates = validAirDates;
+        data.validPeriods = validPeriods;
+        data.validEpNumbers = validEpNumbers;
+        data.validCount = validCount;
+        data.maxValidEp = maxValidEp;
         _tmdbSeasonOrderCache.set(cacheKey, { data, ts: Date.now() });
         _tmdbPeriodMapCache.set(cacheKey, {
           periodParts, periodFirst, periodSegCount, segCharParts: _segCharPartMap, ts: Date.now()
@@ -11784,6 +11878,320 @@ function _resolvePeriodToEpisode(baseName, season, period, segChar) {
     const first = m.periodFirst.get(period);
     if (Number.isFinite(first)) return first;
     return null;
+  } catch { return null; }
+}
+
+/**
+ * ★★ v157：TMDb 播出日期白名單 — 判斷站方呢一段係咪「本季真實集數」 ★★
+ *
+ * 問題（使用者回報 + 實測確認）：
+ *   播放列表出現大量「唔相干嘅期數」。根因係站方 `vod_play_url`
+ *   混入咗** TMDb 根本冇嘅播出日**：
+ *     暴風《一饭封神》S1 → 48 段正片，但只有 26 個日期命中 TMDb，
+ *       其餘 22 段係 20250719 / 20250720 / 20250721 / 20250722 …
+ *     非凡《日落时分说爱你》S1 → 45 段正片，只有 2 個命中
+ *     如意《一饭封神》→ 站方仲有 20250818 / 20250905 等 TMDb 冇嘅日子
+ *
+ * 解法：用 TMDb 整季嘅播出日期 + 期號建白名單。
+ *   站方一段集名如果有：
+ *     • 日期   → 該日期必須喺 TMDb 嘅播出日清單內
+ *     • 期號   → 該期號必須喺 TMDb 嘅期號清單內
+ *     • 都冇  → 交由呼叫端用序列位置對齊（保守保留）
+ *
+ * @param baseName 片名（TMDb 搜尋用同一個）
+ * @param season   季
+ * @param rawName  站方原始集名
+ * @param seasonOrderData getTMDBSeasonDateOrder() 的回傳（可為 null）
+ * @returns 'ok' | 'noise' | null（null = 唔知，呼叫端自行決定）
+ */
+function _classifyVarietySegAgainstTmdb(baseName, season, rawName, seasonOrderData) {
+  try {
+    if (!seasonOrderData) return null;
+    const validAirDates = seasonOrderData.validAirDates;
+    const validPeriods = seasonOrderData.validPeriods;
+    if (!validAirDates || !validPeriods) return null;
+    if (!validAirDates.size && !validPeriods.size) return null;
+
+    const raw = String(rawName || '');
+    // 站方集名 → 日期（YYYYMMDD 整數）
+    let dateInt = null;
+    try { dateInt = _parseEpDate(raw); } catch { dateInt = null; }
+    if (dateInt == null) {
+      // 前綴式日期（「乘风破浪的姐姐第一季06.12期-上」）
+      try {
+        const m2 = raw.match(/(20\d{2})[.\-\/](\d{1,2})[.\-\/](\d{1,2})/);
+        if (m2) dateInt = parseInt(`${m2[1]}${String(m2[2]).padStart(2,'0')}${String(m2[3]).padStart(2,'0')}`, 10);
+      } catch {}
+    }
+
+    // 站方集名 → 期號
+    let period = null;
+    try {
+      const pm = raw.match(/第\s*0*(\d{1,3})\s*期/);
+      if (pm && !_isDateNumberStr(pm[1])) {
+        const p = parseInt(pm[1], 10);
+        if (Number.isFinite(p) && p > 0) period = p;
+      }
+      // 「第20251225期」→ 日期殼，唔算期號
+      if (period == null) {
+        const pd = raw.match(/第\s*(20\d{6})\s*期/);
+        if (pd) {
+          const d = parseInt(pd[1], 10);
+          if (validAirDates.has(d)) dateInt = dateInt ?? d;
+        }
+      }
+    } catch {}
+
+    // ★ 判定
+    if (dateInt != null) {
+      // 有日期 → 該日期必須喺 TMDb 播出日清單
+      return validAirDates.has(dateInt) ? 'ok' : 'noise';
+    }
+    if (period != null) {
+      // 有期號 → 該期必須喺 TMDb 期號清單
+      return validPeriods.has(period) ? 'ok' : 'noise';
+    }
+    // 冇日期又冇期號 → 唔知（交由序列對齊處理）
+    return null;
+  } catch { return null; }
+}
+
+/**
+ * ★★ v157：站方集號 → TMDb 集號（純日期 / 純期號 路線）★★
+ *
+ * 補上 `_resolvePeriodToEpisode` 覆蓋唔到嘅情況：
+ *   - 站方只有裸日期（「20250717上」「20250719」）→ 用 TMDb 播出日 + 同日序位
+ *   - 站方只有「第N期」（無段序字）→ 用 TMDb 該期第一集
+ *
+ * @returns 集號（number）或 null
+ */
+function _resolveVarietySegByDateOrPeriod(baseName, season, rawName, seasonOrderData) {
+  try {
+    if (!seasonOrderData) return null;
+    const byDate = seasonOrderData.byDate;
+    const periodParts = seasonOrderData.periodParts;
+    const periodFirst = seasonOrderData.periodFirst;
+    if (!byDate || !periodParts) return null;
+
+    const raw = String(rawName || '');
+    // 日期
+    let dateInt = null;
+    try { dateInt = _parseEpDate(raw); } catch { dateInt = null; }
+    if (dateInt == null) {
+      try {
+        const m2 = raw.match(/(20\d{2})[.\-\/](\d{1,2})[.\-\/](\d{1,2})/);
+        if (m2) dateInt = parseInt(`${m2[1]}${String(m2[2]).padStart(2,'0')}${String(m2[3]).padStart(2,'0')}`, 10);
+      } catch {}
+    }
+    if (dateInt != null) {
+      const g = byDate.get(dateInt);
+      if (!g || !g.count) return null;
+      // 同日多集 → 用段序（上/中/下）推 ordinal
+      const segCh = _extractSegChar(raw);
+      if (g.count === 1) {
+        const only = [...g.order.keys()][0];
+        return Number.isFinite(only) ? only : null;
+      }
+      if (segCh) {
+        // 段序字 → 該日嘅第幾集：用 TMDb 集名入面嘅段序字順序
+        const eps = seasonOrderData.epSegOrder && seasonOrderData.epSegOrder.get(dateInt);
+        if (eps && eps.length) {
+          const idx = eps.findIndex(x => x.seg === segCh);
+          if (idx >= 0) {
+            const epNo = eps[idx].n;
+            if (g.order.has(epNo)) return epNo;
+          }
+        }
+        // 冇段序對照 → 退回該日第一集（保守）
+        const first = [...g.order.keys()].sort((a,b)=>a-b)[0];
+        return Number.isFinite(first) ? first : null;
+      }
+      // 冇段序但同日多集 → 取該日最尾一集（實測站方多數用「上/中/下」）
+      const list = [...g.order.keys()].sort((a,b)=>a-b);
+      return Number.isFinite(list[list.length-1]) ? list[list.length-1] : null;
+    }
+
+    // 期號（無段序字）→ 該期第一集
+    const pm = raw.match(/第\s*0*(\d{1,3})\s*期/);
+    if (pm && !_isDateNumberStr(pm[1])) {
+      const p = parseInt(pm[1], 10);
+      if (Number.isFinite(p) && p > 0) {
+        const segCh = _extractSegChar(raw);
+        if (segCh) {
+          // 有段序 → periodParts
+          for (const [k, ep] of periodParts.entries()) {
+            const [pp] = k.split('|');
+            if (parseInt(pp, 10) === p) {
+              const scm = seasonOrderData.segCharParts && seasonOrderData.segCharParts.get(p);
+              if (Array.isArray(scm)) {
+                const hit = scm.find(x => x && x.seg === segCh);
+                if (hit && Number.isFinite(hit.part)) {
+                  const e2 = periodParts.get(`${p}|${hit.part}`);
+                  if (Number.isFinite(e2)) return e2;
+                }
+              }
+              break;
+            }
+          }
+        }
+        const first = periodFirst && periodFirst.get(p);
+        if (Number.isFinite(first)) return first;
+      }
+    }
+    return null;
+  } catch { return null; }
+}
+
+/**
+ * 抽出集名入面嘅段序字（上 / 中 / 下）。
+ * 兼容：「第1期上」「第1期（上）」「20250717上」「20201113.上」「上哈」。
+ */
+function _extractSegChar(rawName) {
+  try {
+    const raw = String(rawName || '');
+    // 括號包住：「（上）」
+    let m = raw.match(/[（(]\s*([上中下])\s*[）)]/);
+    if (m) return m[1];
+    // 期/日期後緊接：「第1期上」「20250717上」「20201113.上」
+    m = raw.match(/[期.\-—_ ]\s*([上中下])\s*(?:$|[哈版篇])/);
+    if (m) return m[1];
+    // 尾巴：「第1期：初舞台 上」
+    m = raw.match(/([上中下])\s*$/);
+    if (m) return m[1];
+    // 尾巴括號：「第1期：初舞台（上）」
+    m = raw.match(/([上中下])\s*[）)]\s*$/);
+    if (m) return m[1];
+    return null;
+  } catch { return null; }
+}
+
+/**
+ * ★★ v157：跨站「連續集號」→ TMDb 集號 對齊 ★★
+ *
+ * 問題（實測《哈哈哈哈哈》S1 / 《向往的生活》S2）：
+ *   樂子站《哈哈哈哈哈第一季》= 「第01集」…「第23集」（冇日期、冇期號）
+ *   優質站《向往的生活第二季》= 「第00集」…「第13集」
+ *   但 TMDb《哈哈哈哈哈》S1 = E1 先導片 + 12 期×上/下（25 集）
+ *       TMDb《向往的生活》S2 = E1 先導片 + E2-E15（15 集）
+ *   → 站方嘅連續集號**唔等於** TMDb 集號（差 1，或差 2）。
+ *
+ * 解法（跨站共識 + TMDb 錨）：
+ *   1. 收集每個站嘅「集名 → 內容線索」：
+ *        有日期  → 線索 = 日期(+段序)
+ *        有期號  → 線索 = 期號(+段序)
+ *   2. 用線索查 TMDb → 得到 TMDb 集號
+ *   3. 同一站內，「連續集號 N」對應邊個 TMDb 集號？
+ *      → 用「該站有線索嘅集」推算偏移，再套用到冇線索嘅集
+ *   4. 跨站投票：多站同意嘅映射優先
+ *
+ * @param baseName 片名
+ * @param season   季
+ * @param stationEpisodes 各站嘅 {explicit, date, period, seg} 陣列
+ * @param seasonOrderData TMDb 整季資料
+ * @returns Map<explicit, TMDb集號>
+ */
+function _alignVarietyExplicitAcrossStations(baseName, season, stationEpisodes, seasonOrderData) {
+  try {
+    if (!seasonOrderData) return null;
+    const byDate = seasonOrderData.byDate;
+    const periodParts = seasonOrderData.periodParts;
+    const periodFirst = seasonOrderData.periodFirst;
+    const validEpNumbers = seasonOrderData.validEpNumbers;
+    if (!byDate || !validEpNumbers) return null;
+
+    const key = `${baseName}|${season}`;
+    const cached = _varietyExplicitAlignCache.get(key);
+    if (cached && cached.map) return cached.map;
+
+    const result = new Map();
+    // ── Step 1 & 2：每個站嘅「集號 → TMDb 集號」線索 ──────
+    const perStation = [];
+    for (const st of stationEpisodes) {
+      const pairs = [];   // {explicit, ep}
+      for (const e of st) {
+        if (e.explicit == null) continue;
+        let ep = null;
+        // 線索 a：日期（含段序）
+        if (e.date != null) {
+          const g = byDate.get(e.date);
+          if (g && g.count) {
+            if (e.seg) {
+              const arr = seasonOrderData.epSegOrder?.get(e.date);
+              if (arr) {
+                const hit = arr.find(x => x.seg === e.seg);
+                if (hit) ep = hit.n;
+              }
+              if (ep == null && g.count === 1) ep = [...g.order.keys()][0];
+            } else {
+              const list = [...g.order.keys()].sort((a, b) => a - b);
+              ep = list[list.length - 1];
+            }
+          }
+        }
+        // 線索 b：期號
+        if (ep == null && e.period != null) {
+          if (e.seg) {
+            const scm = seasonOrderData.segCharParts?.get(e.period);
+            if (Array.isArray(scm)) {
+              const hit = scm.find(x => x.seg === e.seg);
+              if (hit && Number.isFinite(hit.part)) {
+                const v = periodParts.get(`${e.period}|${hit.part}`);
+                if (Number.isFinite(v)) ep = v;
+              }
+            }
+          }
+          if (ep == null) {
+            const f = periodFirst?.get(e.period);
+            if (Number.isFinite(f)) ep = f;
+          }
+        }
+        if (ep != null && validEpNumbers.has(ep)) pairs.push({ explicit: e.explicit, ep });
+      }
+      perStation.push({ host: st.host, pairs, all: st });
+    }
+
+    // ── Step 3：由「有線索嘅集」推偏移 ─────────────────────
+    //   一個站嘅連續集號通常等差（explicit = seq + k）。
+    //   用有線索嘅集 → 求 k（多數投票）→ 套用到全部集
+    for (const st of perStation) {
+      if (!st.pairs.length) continue;
+      const offsets = new Map();
+      for (const p of st.pairs) {
+        // k = explicit - (TMDb 集號在該站序列中嘅位置)
+        //   用「TMDb 集號排序後嘅位置」→ 需要站方序列順序，假設按 explicit 升序
+        //   簡化：用 ep - explicit 作為偏移候選
+        const k = p.ep - p.explicit;
+        offsets.set(k, (offsets.get(k) || 0) + 1);
+      }
+      let bestK = null, bestN = 0;
+      for (const [k, n] of offsets) if (n > bestN) { bestN = n; bestK = k; }
+      if (bestK == null) continue;
+      // 驗證：偏移後嘅集號要落喺 TMDb 有效集範圍
+      const okRate = st.pairs.filter(p => (p.explicit + bestK) === p.ep).length / st.pairs.length;
+      if (okRate < 0.5) continue;
+      for (const e of st.all) {
+        if (e.explicit == null) continue;
+        const v = e.explicit + bestK;
+        if (validEpNumbers.has(v) && !result.has(e.explicit)) result.set(e.explicit, v);
+      }
+    }
+
+    // ── Step 4：跨站投票（多站同意嘅映射優先）──────────────
+    const votes = new Map();   // explicit → Map<ep, count>
+    for (const st of perStation) {
+      for (const p of st.pairs) {
+        if (!votes.has(p.explicit)) votes.set(p.explicit, new Map());
+        const m = votes.get(p.explicit);
+        m.set(p.ep, (m.get(p.ep) || 0) + 1);
+      }
+    }
+    for (const [explicit, m] of votes) {
+      const sorted = [...m.entries()].sort((a, b) => b[1] - a[1]);
+      if (sorted.length && sorted[0][1] > 1) result.set(explicit, sorted[0][0]);
+    }
+
+    _varietyExplicitAlignCache.set(key, { map: result, ts: Date.now() });
+    return result;
   } catch { return null; }
 }
 
@@ -15111,6 +15519,18 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
           _combinedPeriodCache.set(_ck2, { acc: _cm.acc, res: _cm, ts: Date.now() });
         }
       } catch {}
+      // ★★ v157：預載 TMDb 整季資料（播出日期白名單 + 同日序位表）★★
+      //   有了呢張表就可以：
+      //     1. 丟掉站方混入嘅「TMDb 冇嘅播出日」（噪音集數）
+      //     2. 對「裸日期 + 上/中/下」嘅集名補上正確集號
+      //   載入失敗（冇 Key / 逾時）→ _tmdbVarietyWhitelist = null
+      //   → 行為退回現況（唔會變差）。
+      const _tmdbVarietyWhitelist = await (async () => {
+        try {
+          return await getTMDBSeasonDateOrder(
+            targetInfo?.baseName, 'tv', targetInfo?.seasonNumber, 2500);
+        } catch { return null; }
+      })();
       // ★ 綜藝純日期集名（「20251222」這類）不賦位置集數：第 N 個播出日
       //   ≠ TMDb 第 N 集（站方會拆上/下集、補特別篇，順序硬對只會播錯集）。
       //   只認顯式集數（_macEpNumber）；抽不出就保持 null，交給
@@ -15188,6 +15608,60 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
                 const _dsEp = _resolveSegToEpisodeCombined(
                   targetInfo?.baseName, targetInfo?.seasonNumber, _dm, _sm[1]);
                 if (Number.isFinite(_dsEp) && _dsEp > 0) episodeNumber = _dsEp;
+              }
+            } catch {}
+          }
+
+          // ★★ v157：TMDb 播出日期白名單 → 判定「呢段係咪真實集數」★★
+          //
+          // 問題（使用者回報「播放列表有太多不相關的期數」）：
+          //   站方 vod_play_url 混入 TMDb 根本冇嘅播出日，例如
+          //   暴風《一饭封神》S1 → 48 段正片，只有 26 個日期命中 TMDb，
+          //   其餘 22 段係 20250719 / 20250720 / 20250721 …
+          //   非凡《日落时分说爱你》S1 → 45 段正片，只有 2 個命中。
+          //   → 呢啲全部變成「不相干嘅期數」出現在播放列表。
+          //
+          // 修法：用 TMDb 整季嘅播出日期 / 期號做白名單。
+          //   • 日期唔喺 TMDb 播出日清單 → 判定為噪音，丟掉
+          //   • 期號唔喺 TMDb 期號清單     → 判定為噪音，丟掉
+          //   • 都冇（純「第01集」）        → 交由序列對齊（保守保留）
+          //
+          // ★ 同時補上集號：站方只有裸日期（「20250717上」）時，
+          //   用 TMDb 播出日 + 同日序位（「上/中/下」）對到正確集號。
+          if (_isMultiEpisodeType && _tmdbVarietyWhitelist) {
+            try {
+              const _so = _tmdbVarietyWhitelist;
+              // (1) 白名單判定 → 噪音段直接丟
+              const _cls = _classifyVarietySegAgainstTmdb(
+                targetInfo?.baseName, targetInfo?.seasonNumber, epName, _so);
+              if (_cls === 'noise') {
+                return;   // ← 丟掉呢一段
+              }
+              // (2) 補集號：裸日期 / 無段序期號 → TMDb 集號
+              if (episodeNumber == null || _isDateLikeEpName(epName)) {
+                const _r = _resolveVarietySegByDateOrPeriod(
+                  targetInfo?.baseName, targetInfo?.seasonNumber, epName, _so);
+                if (Number.isFinite(_r) && _r > 0) episodeNumber = _r;
+              }
+              // (3) ★ 跨站共識集號（處理只有「第01集」嘅站）
+              if (episodeNumber == null) {
+                const _am = _varietyExplicitAlignCache.get(
+                  `${targetInfo?.baseName || ''}|${targetInfo?.seasonNumber || 1}`);
+                if (_am && _am.map) {
+                  const _em = epName.match(/第\s*0*(\d+)\s*集/);
+                  if (_em) {
+                    const _en = parseInt(_em[1], 10);
+                    if (Number.isFinite(_en) && _en > 0) {
+                      const _v = _am.map.get(_en);
+                      if (Number.isFinite(_v)) episodeNumber = _v;
+                    }
+                  }
+                }
+              }
+              // (4) 超額集號裁剪：集號 > TMDb 有效集數 → 丟掉
+              if (episodeNumber != null && _so.maxValidEp > 0
+                  && episodeNumber > _so.maxValidEp) {
+                return;
               }
             } catch {}
           }
@@ -26860,6 +27334,69 @@ function _v171DeriveVariantList(baseList, variant) {
       } catch (e) {
         console.warn('[TMDB-diag] 原始查詢詞補搜失敗:', e?.message || e);
       }
+    }
+
+    // ★★★ v157：跨站「集名 → TMDb 集號」共識預處理 ★★★
+    //
+    // 目的：部分站嘅集名完全冇日期、冇期號（只有「第01集」…），
+    //   而 TMDb 嘅編號未必同站方一致（TMDb E1 可能係「先導片」）。
+    //   → 用**其他站**嘅日期/期號線索做跨站共識，校準呢啲站嘅偏移。
+    //
+    // 必須喺呢度做（所有站嘅搜尋結果都到手之後、各站詳細頁解析之前），
+    //   否則每個站獨立處理 → 冇跨站資訊 → 校準唔到。
+    try {
+      if (type === 'variety' || type === 'tv') {
+        const _so = await getTMDBSeasonDateOrder(
+          targetInfo?.baseName, 'tv', targetInfo?.seasonNumber, 2500);
+        if (_so) {
+          const _stations = [];
+          for (const s of _macSearches) {
+            const list = s?.list || [];
+            // 揀最似目標季嗰條
+            let best = null, bestScore = -Infinity;
+            for (const it of list) {
+              if (!it?.vod_name || !it?.vod_play_url) continue;
+              const info = extractEnhancedInfo(it.vod_name, it);
+              const mm = isSmartSeriesMatch(targetInfo, info, matchStrictness);
+              if (!mm.match) continue;
+              const sc = (mm.confidence >= 0.9 ? 100 : 0) + (mm.score || 0);
+              if (sc > bestScore) { bestScore = sc; best = it; }
+            }
+            if (!best) continue;
+            const names = String(best.vod_play_url || '').split('$$$')[0].split('#')
+              .map(x => x.split('$')[0]).filter(Boolean);
+            const eps = [];
+            for (const nm of names) {
+              let explicit = null;
+              const em = nm.match(/第\s*0*(\d+)\s*集/);
+              if (em) { const n = parseInt(em[1], 10); if (Number.isFinite(n) && n > 0 && n < 1000) explicit = n; }
+              if (explicit == null) continue;
+              let date = null;
+              try { date = _parseEpDate(nm); } catch { date = null; }
+              let period = null;
+              const pm = nm.match(/第\s*0*(\d{1,3})\s*期/);
+              if (pm && !_isDateNumberStr(pm[1])) {
+                const p = parseInt(pm[1], 10);
+                if (Number.isFinite(p) && p > 0) period = p;
+              }
+              eps.push({ explicit, date, period, seg: _extractSegChar(nm) });
+            }
+            if (eps.length) _stations.push({ host: s.site?.title || '?', eps });
+          }
+          if (_stations.length) {
+            const _align = _alignVarietyExplicitAcrossStations(
+              targetInfo?.baseName, targetInfo?.seasonNumber, _stations, _so);
+            if (_align && _align.size) {
+              console.log(`🔗 [v157] 跨站集號共識: ${_stations.length} 站 → ${_align.size} 個集號對齊`);
+              _varietyExplicitAlignCache.set(
+                `${targetInfo?.baseName}|${targetInfo?.seasonNumber}`,
+                { map: _align, ts: Date.now() });
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[v157] 跨站集號共識失敗:', e?.message || e);
     }
 
     // ★★ v125.4：次順位別名候選結果**合併**（修正「部分命中」）★★
