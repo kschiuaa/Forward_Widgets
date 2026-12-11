@@ -6297,7 +6297,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.5.0",
+  version: "2.6.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -19476,7 +19476,10 @@ const _ADAPTER_LAZY_INFLIGHT = new Map();
  * TTL 刻意很短：只覆蓋「同一次搜尋內預熱 → 收尾」這段窗口。
  */
 const _ADAPTER_LAZY_CACHE = new Map();
-const _ADAPTER_LAZY_CACHE_TTL = 15000;
+// 只覆蓋「同一次 loadResource 內預熱 → 收尾」這段窗口。
+// ★ 刻意短：簽名站的播放網址是短效且綁 IP 的，跨集/跨次重用會拿到已失效的簽名
+//   → 播放器 403（「播唔到」）。寧可多打一次 /episode/url，也不要回放舊簽名。
+const _ADAPTER_LAZY_CACHE_TTL = 8000;
 
 async function _adapterResolveLazyUrlInner(url, tok) {
   const site = ADAPTER_SITES.find(s => s.id === tok.s);
