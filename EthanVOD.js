@@ -5869,7 +5869,9 @@ const CONFIG = {
   //       · 電影層：TC 品質（槍版）變體 → 直接 continue
   //       · 匯聚層：_isPrematureVersion 再過一次（保險）
   //   ★ 實測 movie/tv 零回歸（失去 0 / 新增 0）✅
-  WIDGET_VERSION: 178,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
+  // ★ 179：金牌影視（siteJpyy）預設停用（CDN 限流會令播放中斷），
+  //   需要時由使用者在設定頁手動啟用。
+  WIDGET_VERSION: 179,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
   // 從 12000 縮到 9000：搭配 REQUEST_TIMEOUT 4000 + RETRY_ATTEMPTS 1，
@@ -6297,7 +6299,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.6.0",
+  version: "3.0.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -6381,15 +6383,17 @@ WidgetMetadata = {
     },
     {
       // 簽名型站每站開關。兩個都關 → 整條簽名站管線不跑。
+      // ★ 預設停用：金牌影視（jpyy）的 CDN 會對同一 IP 限流（實測 403/444/逾時），
+      //   播到一半被斷線 → 使用者體感「播唔到」。確定要查金牌影視時再手動啟用。
       name: "siteJpyy",
       title: "站點開關・金牌影視",
       type: "enumeration",
-      description: "停用後不再查金牌影視\n真人劇必開",
+      description: "預設停用：CDN 會限流導致播放中斷\n需要時手動改為啟用",
       enumOptions: [
         { title: "啟用", value: "enabled" },
         { title: "停用", value: "disabled" }
       ],
-      value: "enabled"
+      value: "disabled"
     },
     {
       name: "matchStrictness",
