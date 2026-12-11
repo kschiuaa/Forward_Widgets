@@ -4291,10 +4291,6 @@ const CONFIG = {
   // 並發 6），使用者要等到 probe 結束才看得到任何結果。對 100 筆規模
   // 的搜尋，probe 必須夠快，否則使用者體驗崩潰。
   URL_PROBE_TIMEOUT: 2000,
-  // URL 存活探測結果的 TTL（秒）。同一支片子的各集幾乎共用同一批站點，
-  // 探過就重用，避免撳下一集時對每個站再打一次 HEAD。
-  // 失效 URL 也會快取（alive=false）：十分鐘內唔會再打，之後自然重探。
-  URL_PROBE_CACHE_TTL: 600,
   // 同時進行的 HEAD probe 數。m3u8 在不同 CDN，併發可壓低總時間。
   URL_PROBE_CONCURRENCY: 24,
   // 實際清晰度探測（master m3u8 的 #EXT-X-STREAM-INF:RESOLUTION）。
@@ -5860,16 +5856,7 @@ const CONFIG = {
   //        → 所有站用同一份已驗證季序位表 → 越界集號 E15…E76 消失 ✅
   //   影響範圍：**只有綜藝**（站方集名或 TMDb 集名似期號型先啟動）
   //     → 電影 / 電視劇 / 動漫零回歸（實測 losing 0 / gaining 0）✅
-  // ★★★ v177.1 / v177.2 / v177.3：顯示名 + 搶先版過濾 ★★★
-  //   (1) v177.1：「精簡版」改回站方原文「純享版」（使用者要求）
-  //   (2) v177.2：過濾綜藝嘅「搶先版 / 搶先看」
-  //   (3) v177.3：**全部類型**（包括電影）都過濾「搶先版 / 搶先看」
-  //       · 條目層：片名帶「抢先版」→ 整條目唔入結果
-  //       · 集名層：集名帶「抢先看 / 抢看版」→ 該集唔建立資源
-  //       · 電影層：TC 品質（槍版）變體 → 直接 continue
-  //       · 匯聚層：_isPrematureVersion 再過一次（保險）
-  //   ★ 實測 movie/tv 零回歸（失去 0 / 新增 0）✅
-  WIDGET_VERSION: 178,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
+  WIDGET_VERSION: 177,  // 整批搜尋時限（毫秒）。只是最後一道保險，正常情況下不會用到 ——
   // 已有「站數足夠」與「在途請求已無望」兩道提早收尾。
   // 需容納最慢站的逾時(SLOW_SITE_TIMEOUT)+重試退避。
   // 從 12000 縮到 9000：搭配 REQUEST_TIMEOUT 4000 + RETRY_ATTEMPTS 1，
@@ -6297,7 +6284,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.5.0",
+  version: "2.0.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -17864,35 +17851,6 @@ function parseCacheValue(raw) {
 const _PROBE_INFLIGHT = new Map();
 
 /**
- * URL 存活探測的結果快取：url → { alive, ts }。
- *
- * 為什麼要「結果」快取而不只是 in-flight 去重：in-flight 表在探測完成後即
- * 刪除，下一集／下一次搜尋對同一批站點又會全部重打一次 HEAD（實測 log 裡
- * 同一個 CDN 路徑出現 2~3 次就是這樣來的）。同一支片子的各集幾乎共用同一批
- * 站點，結果在短時間內重複使用即可，TTL 過期才重新確認。
- * 只在「拿到確定狀態碼」時寫入；網絡異常（例外）不快取，下次照樣重試。
- */
-const _PROBE_RESULT_CACHE = new Map();
-function _probeCacheGet(url) {
-  try {
-    const hit = _PROBE_RESULT_CACHE.get(url);
-    if (!hit) return null;
-    const ttl = (CONFIG.URL_PROBE_CACHE_TTL ?? 600) * 1000;
-    if (Date.now() - hit.ts > ttl) { _PROBE_RESULT_CACHE.delete(url); return null; }
-    return hit.alive;
-  } catch (_) { return null; }
-}
-function _probeCacheSet(url, alive) {
-  try {
-    if (_PROBE_RESULT_CACHE.size > 2000) {
-      const first = _PROBE_RESULT_CACHE.keys().next().value;
-      if (first != null) _PROBE_RESULT_CACHE.delete(first);
-    }
-    _PROBE_RESULT_CACHE.set(url, { alive, ts: Date.now() });
-  } catch (_) {}
-}
-
-/**
  * 並行探測一組 URL，回傳對應位置的 boolean（true=活著，false=失效/timeout）。
  * 用於 cache 寫入前過濾，避免把死 URL 寫進 cache 讓下次進入還會拿到舊失效 URL。
  * HEAD 探測比 GET 省頻寬；CDN 對 HEAD 通常也會回正確狀態碼。
@@ -17938,10 +17896,7 @@ async function probeUrlsAlive(urls, opts = {}) {
       try {
         const resp = await Widget.http.request({ url: u, method: 'HEAD', timeout });
         const code = resp?.statusCode ?? 0;
-        if (!code) return false; // runtime 沒回狀態碼：不算確定結果，不快取
-        const alive = code >= 200 && code < 400;
-        _probeCacheSet(u, alive);
-        return alive;
+        return code >= 200 && code < 400;
       } catch (_) {
         // 某些 CDN 不接受 HEAD，會在 GET 時回 405/200 → 標失效，
         // 不寫 cache，下次重搜時自然重新探測。
@@ -17963,13 +17918,6 @@ async function probeUrlsAlive(urls, opts = {}) {
   const borrowed = [];             // 沿用既有 in-flight 的索引（不佔本輪額度）
   const todo = [];                 // 本輪要啟動的索引
   for (let k = 0; k < uniqueUrls.length; k++) {
-    const cached = _probeCacheGet(uniqueUrls[k]);
-    if (cached !== null) {
-      // 已探過且未過期：直接沿用結果，唔再打 HEAD（跨集、跨次搜尋都有效）。
-      uniquePromises[k] = Promise.resolve(cached);
-      borrowed.push(k);
-      continue;
-    }
     const existing = _PROBE_INFLIGHT.get(uniqueUrls[k]);
     if (existing) {
       uniquePromises[k] = existing;
