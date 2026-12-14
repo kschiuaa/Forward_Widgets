@@ -2298,9 +2298,12 @@ async function _fetchTmdbReleaseYear(tmdbId, tmdbType) {
       _tmdbReleaseYearCache.set(ck, { ts: Date.now(), year: _y2 });
       return _y2;
     }
-    const url = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}`;
-    const res = await Widget.http.get(url);
-    const data = res?.data || {};
+    const url = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${encodeURIComponent(apiKey)}`;
+    const res = await Widget.http.get(url, {
+      timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+      headers: { 'Accept': 'application/json' }
+    });
+    const data = _unwrapHttpResponse(res) || res?.data || {};
     const raw = type === 'tv' ? (data.first_air_date || data.release_date) : (data.release_date || data.first_air_date);
     const yr = raw ? Number(String(raw).slice(0, 4)) : null;
     const year = (yr && Number.isFinite(yr)) ? yr : null;
@@ -2383,7 +2386,10 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
 
   const list = data?.translations?.translations;
   if (!Array.isArray(list)) {
-    _tmdbRegionTitleCache.set(ck, { titles: [], ts: Date.now() });
+    // ★★★ v178（零損失）：暫時性失敗（逾時/網絡）唔好快取空結果 24h ★★★
+    //   data 為 null = 根本冇回應 → 快取 [] 會令之後 24h 全部誤判「無地區標題」。
+    //   只喺真係攞到回應但冇 translations 欄時先快取空（API 真無資料）。
+    if (data) _tmdbRegionTitleCache.set(ck, { titles: [], ts: Date.now() });
     return [];
   }
 
@@ -2760,13 +2766,23 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
   const _hasArcSubtitle = _subSplit.hasArc;
 
   // ── 並行打所有變體 ──
-  const fetches = queries.map(q => {
-    const url = searchUrlBase(langCn, q);
+  // ★★★ v178 效能（零損失）：英文查詢同步補打 en-US ★★★
+  //   英文片名用 zh-CN 搜 TMDB 命中率低 → 成日要落 /search/multi 補搜（多一輪串行等待）。
+  //   英文查詢詞同步用 en-US 搜一次（與 zh-CN 並行，唔增加串行時間），候選集係原本嘅超集、
+  //   之後照舊按 id 去重 + 同一套評分揀 hit → 結果只會多唔會少。
+  const _qHasCjk = /[\u3400-\u9fff]/.test(qRaw);
+  const _searchJobs = [];
+  for (const q of queries) {
+    _searchJobs.push({ q, lang: langCn });
+    if (!_qHasCjk) _searchJobs.push({ q, lang: 'en-US' });
+  }
+  const fetches = _searchJobs.map(({ q, lang }) => {
+    const url = searchUrlBase(lang, q);
     return Widget.http.get(url, {
       timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
       headers: { 'Accept': 'application/json' }
     }).then(_unwrapHttpResponse).catch((e) => {
-      console.log(`[TMDB-diag] search EXCEPTION (q="${q}"): ${e?.message || e}`);
+      console.log(`[TMDB-diag] search EXCEPTION (q="${q}" lang="${lang}"): ${e?.message || e}`);
       return null;
     });
   });
@@ -2789,7 +2805,7 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
     const data = responses[i];
     if (!data?.results?.length) continue;
     respCount++;
-    console.log(`[TMDB-diag] search hit q="${queries[i]}" n=${data.results.length}`);
+    console.log(`[TMDB-diag] search hit q="${_searchJobs[i].q}" lang="${_searchJobs[i].lang}" n=${data.results.length}`);
     for (const r of data.results) {
       if (!r || r.id == null) continue;
       if (seenIds.has(r.id)) continue;
@@ -2952,13 +2968,19 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
       }));
       _ctSorted.sort((a, b) => (b._s - a._s) || (a._i - b._i));
 
-      for (const _ctItem of _ctSorted) {
+      // ★★★ v178 效能（零損失）：路徑 B 並行化 ★★★
+      //   原本逐個 await _fetchTmdbRegionTitles（每跳逾時 2500ms × 最多 4 個 = 最壞 ~10s 串行等待），
+      //   係英文片名進入詳情頁最慢嘅單一來源（英文 × 中文相似度低 → 大部分候選都行路徑 B）。
+      //   修法：先同步分類（路徑 A 直接收 / 路徑 B 計次序取頭 _CT_PATHB_MAX 個 / 超額直接拒），
+      //   路徑 B 嘅 translations 全部並行發出，最後按 _ctSorted 原次序寫 _crossTypeKept/_crossTypeRejected。
+      //   → 判定輸入、配額、次序、結果集全部不變，只係「等待方式」由串行改並行。
+      const _ctDecisions = new Array(_ctSorted.length).fill(null);
+      const _ctPathBJous = [];
+      for (let _ci = 0; _ci < _ctSorted.length; _ci++) {
+        const _ctItem = _ctSorted[_ci];
         const r = _ctItem.r;
         const _nm = String(r?.name || r?.title || '').trim();
         const _ctType = r.media_type === 'movie' ? 'movie' : 'tv';
-
-        // ── 路徑 A：字面就很像（>= 0.34 且系列名也像）→ 直接收 ──
-        //   （「同名不同型別」的正常情況，例如「無間道」電影 vs 電視劇）
         const _pure = _tmdbHitMatchScoreWithoutPop(qRaw, r);
         const _sSeries = _nm
           ? calculateStringSimilarity(
@@ -2967,57 +2989,42 @@ async function _fetchTMDBAliasesAsync(baseName, type, cacheKey) {
             )
           : 0;
         if (_pure >= 0.34 && _sSeries >= 0.34) {
-          _crossTypeKept.push(r);
+          _ctDecisions[_ci] = { keep: true };
           continue;
         }
-
-        // ── 路徑 B：字面不像（純跨區改名）→ 官方地區片名**精確**比對 ──
-        //
-        // ★★★ v167：**限制路徑 B 嘅請求數**（效能） ★★★
-        //
-        // 問題（實測 2026-12-05）：查《生化危機》(movie/1576)
-        //   → /search/multi 候選池含 **13 個**跨型別同名條目
-        //   → 全部字面分唔夠 → 全部走路徑 B → **13 個 /translations 請求**
-        //
-        // ★ 點解可以安全地砍？
-        //   路徑 B 嘅存在意義：「查詢詞 == 該條目嘅**官方地區片名**」
-        //   → 只有**最可能**係該片嘅條目先值得查
-        //   → 路徑 A（字面分高）嘅條目**完全唔受影響**（佢哋根本唔打請求）
-        //   → 所以只限制路徑 B 嘅條目數 → 路徑 A 嘅命中率完全不變 ✅
-        //
-        // ★ 排序：原本 `crossTypeHitsLocal` 係 /search/multi 回應順序（熱度序）
-        //   → 改成「先按字面相關性排」→ 最相關嘅先查
-        //   ★ 保留全部路徑 A 條目（零損失），只限制需要打請求嘅路徑 B 條目
         if (_ctPathBCount >= _CT_PATHB_MAX) {
-          // 超過上限 → 跳過（唔打請求）
-          _crossTypeRejected.push(r);
+          _ctDecisions[_ci] = { keep: false, rejected: r };
           continue;
         }
         _ctPathBCount++;
-        let _titles = [];
-        try {
-          _titles = await _fetchTmdbRegionTitles(r.id, _ctType);
-        } catch { _titles = []; }
-
-        const _normTitles = (Array.isArray(_titles) ? _titles : [])
-          .map(t => normalizeForMatching(String(t || '').trim()))
-          .filter(Boolean);
-        // ★ 精確比對：查詢詞（任一變體）完全等於某個官方片名
-        const _exact = _normTitles.length > 0 &&
-          _qVariants.some(qv => _normTitles.includes(qv));
-        // ★ 官方片名與查詢詞的**剝副標題**後比對（處理「加勒比海盗1：黑珍珠号的诅咒」）
-        const _normTitlesStripped = (Array.isArray(_titles) ? _titles : [])
-          .map(t => normalizeForMatching(_stripSeriesNumberFromTitle(String(t || '').trim())))
-          .filter(Boolean);
-        const _exactStripped = _normTitlesStripped.length > 0 &&
-          _qVariants.some(qv => _normTitlesStripped.includes(qv));
-
-        if (_exact || _exactStripped) {
-          _crossTypeKept.push(r);
-          continue;
-        }
-
-        _crossTypeRejected.push(`${r.media_type}/${r.id}"${_nm}"`);
+        _ctDecisions[_ci] = { keep: null };
+        _ctPathBJous.push(
+          _fetchTmdbRegionTitles(r.id, _ctType)
+            .catch(() => [])
+            .then((_titles) => {
+              const _normTitles = (Array.isArray(_titles) ? _titles : [])
+                .map(t => normalizeForMatching(String(t || '').trim()))
+                .filter(Boolean);
+              const _exact = _normTitles.length > 0 &&
+                _qVariants.some(qv => _normTitles.includes(qv));
+              const _normTitlesStripped = (Array.isArray(_titles) ? _titles : [])
+                .map(t => normalizeForMatching(_stripSeriesNumberFromTitle(String(t || '').trim())))
+                .filter(Boolean);
+              const _exactStripped = _normTitlesStripped.length > 0 &&
+                _qVariants.some(qv => _normTitlesStripped.includes(qv));
+              _ctDecisions[_ci] = (_exact || _exactStripped)
+                ? { keep: true }
+                : { keep: false, rejected: `${r.media_type}/${r.id}"${_nm}"` };
+            })
+        );
+      }
+      if (_ctPathBJous.length) await Promise.all(_ctPathBJous);
+      for (let _ci = 0; _ci < _ctSorted.length; _ci++) {
+        const _d = _ctDecisions[_ci];
+        const r = _ctSorted[_ci].r;
+        if (_d && _d.keep === true) _crossTypeKept.push(r);
+        else if (_d && _d.keep === false) _crossTypeRejected.push(_d.rejected);
+        else _crossTypeRejected.push(r);
       }
     };
     await _crossTypeFilter();
@@ -6299,7 +6306,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "3.0.0",
+  version: "2.1.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -11017,18 +11024,20 @@ async function getTMDBEpisodeAirDateBlocking(baseName, type, season, episode, ma
             `&query=${encodeURIComponent(base)}` +
             `&language=${encodeURIComponent(lang)}`;
           try {
-            const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
-              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-              headers: { 'Accept': 'application/json' }
-            }).then(_unwrapHttpResponse).catch(() => null);
-            if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
-            if (!tmdbId) {
-              const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+            // ★★★ v178 效能（零損失）：CN/TW 並行搜尋，原 TW 只喺 CN 0 命中時先發（串行多等一跳）
+            //   揀 id 次序不變：CN 有結果用 CN 排頭，CN 空先用 TW 排頭 → 結果完全一致，只係並行等待。
+            const [_cnResp, _twResp] = await Promise.all([
+              Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
                 timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
                 headers: { 'Accept': 'application/json' }
-              }).then(_unwrapHttpResponse).catch(() => null);
-              if (twResp?.results?.length) tmdbId = twResp.results[0]?.id || null;
-            }
+              }).then(_unwrapHttpResponse).catch(() => null),
+              Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+                timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+                headers: { 'Accept': 'application/json' }
+              }).then(_unwrapHttpResponse).catch(() => null),
+            ]);
+            if (_cnResp?.results?.length) tmdbId = _cnResp.results[0]?.id || null;
+            if (!tmdbId && _twResp?.results?.length) tmdbId = _twResp.results[0]?.id || null;
           } catch {}
         }
         if (!tmdbId) {
@@ -11176,18 +11185,20 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000, 
         }
         if (!tmdbId) {
           try {
-            const cnResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
-              timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
-              headers: { 'Accept': 'application/json' }
-            }).then(_unwrapHttpResponse).catch(() => null);
-            if (cnResp?.results?.length) tmdbId = cnResp.results[0]?.id || null;
-            if (!tmdbId) {
-              const twResp = await Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+            // ★★★ v178 效能（零損失）：CN/TW 並行搜尋，原 TW 只喺 CN 0 命中時先發（串行多等一跳）
+            //   揀 id 次序不變：CN 有結果用 CN 排頭，CN 空先用 TW 排頭 → 結果完全一致，只係並行等待。
+            const [_cnResp, _twResp] = await Promise.all([
+              Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN'), {
                 timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
                 headers: { 'Accept': 'application/json' }
-              }).then(_unwrapHttpResponse).catch(() => null);
-              if (twResp?.results?.length) tmdbId = twResp.results[0]?.id || null;
-            }
+              }).then(_unwrapHttpResponse).catch(() => null),
+              Widget.http.get(searchUrlBase(CONFIG.TMDB.SEARCH_LANGUAGE || 'zh-TW'), {
+                timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+                headers: { 'Accept': 'application/json' }
+              }).then(_unwrapHttpResponse).catch(() => null),
+            ]);
+            if (_cnResp?.results?.length) tmdbId = _cnResp.results[0]?.id || null;
+            if (!tmdbId && _twResp?.results?.length) tmdbId = _twResp.results[0]?.id || null;
           } catch {}
         }
         // ★★ v176：**候選條目 + 站方月日驗證** ★★
@@ -31385,6 +31396,17 @@ async function loadDetail(link) {
     try {
       _prewarmTmdbAliases(_stripSeasonSuffix(String(title || '').trim()),
         (meta.type === 'movie' ? 'movie' : 'tv'));
+      // ★★★ v178 效能（零損失）：link 帶 TMDB id 時直接預熱地區標題 ★★★
+      //   英文 meta 進影片頁常帶 tmdb id → 之後 _applyDirectTmdbAlias 秒命中快取，
+      //   本身已 await 嘅 translations 等待變 0；冇 id 就完全唔行（行為不變）。
+      const _prewarmId = (() => {
+        const rawId = (meta && meta.id != null) ? String(meta.id).trim() : '';
+        const m = rawId.match(/^(?:tmdb:|tmdb-)?(\d{1,10})$/i);
+        return m ? m[1] : null;
+      })();
+      if (_prewarmId) {
+        _fetchTmdbRegionTitles(_prewarmId, meta.type === 'movie' ? 'movie' : 'tv').catch(() => []);
+      }
     } catch (e) { /* 預熱失敗不影響詳情頁 */ }
     // 季別處理策略（多季合併 + 標籤隔離）：
     //
