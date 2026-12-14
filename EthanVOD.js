@@ -989,20 +989,22 @@ async function _preloadTmdbAliasCacheFromStorage() {
   const aliasKeys = keys.filter(k => typeof k === 'string' && k.startsWith('tmdb_alias_'));
   console.log(`[TMDB-diag] 預載 storage: ${aliasKeys.length} 個 tmdb_alias_* key`);
   let loaded = 0, skipped = 0;
-  for (const key of aliasKeys) {
+  // ★ cold-fix: 並行讀（原本逐 key serial await，key 多時 first search 等滿整段掃描；
+  //   每 key 獨立、寫入不同 cacheKey → 集合/計數完全不變，只是等待並行）
+  await Promise.all(aliasKeys.map(async (key) => {
     try {
       const stored = await _readTmdbAliasCache(key);
-      if (!stored?.aliases?.length) { skipped++; continue; }
+      if (!stored?.aliases?.length) { skipped++; return; }
       // 只載入有 CN 簡體的（v2.8.15 早寫入版本會被 quality check 跳過）
       const hasCnSimp = stored.aliases.some(a => {
         const t = String(a || '').trim();
         return /[一-鿿]/.test(t) && convertChinese(t, false) === t;
       });
-      if (!hasCnSimp) { skipped++; continue; }
+      if (!hasCnSimp) { skipped++; return; }
       _tmdbAliasCache.set(key, { aliases: stored.aliases, ts: stored.ts || Date.now() });
       loaded++;
     } catch (e) { skipped++; }
-  }
+  }));
   console.log(`[TMDB-diag] 預載完成: ${loaded} 個有效（${skipped} 跳過）`);
 }
 
@@ -1024,10 +1026,10 @@ async function _purgeStaleTmdbAliasCache() {
   if (!Array.isArray(keys) || keys.length === 0) return;
   const aliasKeys = keys.filter(k => typeof k === 'string' && k.startsWith('tmdb_alias_'));
   let purged = 0;
-  for (const key of aliasKeys) {
+  await Promise.all(aliasKeys.map(async (key) => {
     try {
       const stored = await _readTmdbAliasCache(key);
-      if (!stored?.aliases?.length) continue;
+      if (!stored?.aliases?.length) return;
       const hasCnSimp = stored.aliases.some(a => {
         const t = String(a || '').trim();
         return /[一-鿿]/.test(t) && convertChinese(t, false) === t;
@@ -1038,7 +1040,7 @@ async function _purgeStaleTmdbAliasCache() {
         purged++;
       }
     } catch (_) {}
-  }
+  }));
   console.log(`[TMDB-diag] 清除 stale tmdb_alias: ${purged} 個`);
 }
 
@@ -2221,12 +2223,24 @@ function _pickBestTmdbHit(results, query, type) {
  * @returns {Promise<boolean>} true = 呢個名只屬於本條目（安全）／false = 屬於另一部
  */
 const _tmdbNameOwnerCache = new Map();
+// ★ cold-fix：同 key 併發共用一個在飛 promise（loadDetail 3 季同時跑 _applyDirectTmdbAlias
+//   → 原本各自 cache miss 後重複打同一 /search；共用後只打一次，判定/結果完全一致）
+const _tmdbNameOwnerInFlight = new Map();
 async function _tmdbNameOwnedByOtherEntry(name, myTmdbId, myType) {
+  const nm0 = String(name || '').trim();
+  if (!nm0 || myTmdbId == null) return false;
+  const _type0 = myType === 'tv' ? 'tv' : 'movie';
+  const _ck0 = `${_type0}|${nm0}|${myTmdbId}`;
+  const _hit0 = _tmdbNameOwnerCache.get(_ck0);
+  if (_hit0 && (Date.now() - _hit0.ts) < 86400000) return !!_hit0.other;
+  const _inflight0 = _tmdbNameOwnerInFlight.get(_ck0);
+  if (_inflight0) return _inflight0;
+  const _run0 = (async () => {
   try {
-    const nm = String(name || '').trim();
+    const nm = nm0;
     if (!nm || myTmdbId == null) return false;
-    const type = myType === 'tv' ? 'tv' : 'movie';
-    const ck = `${type}|${nm}|${myTmdbId}`;
+    const type = _type0;
+    const ck = _ck0;
     const hit = _tmdbNameOwnerCache.get(ck);
     if (hit && (Date.now() - hit.ts) < 86400000) return !!hit.other;
 
@@ -2234,8 +2248,13 @@ async function _tmdbNameOwnedByOtherEntry(name, myTmdbId, myType) {
     if (!apiKey) return false;
     const url = `https://api.themoviedb.org/3/search/${type}` +
       `?query=${encodeURIComponent(nm)}&api_key=${encodeURIComponent(apiKey)}&language=zh-CN`;
-    const res = await Widget.http.get(url);
-    const list = Array.isArray(res?.data?.results) ? res.data.results : [];
+    const res = await Widget.http.get(url, {
+      timeout: CONFIG.TMDB.REQUEST_TIMEOUT,
+      headers: { 'Accept': 'application/json' }
+    });
+    const _unwrapped = _unwrapHttpResponse(res) || res?.data || res;
+    const list = Array.isArray(_unwrapped?.results) ? _unwrapped.results
+      : (Array.isArray(res?.data?.results) ? res.data.results : []);
     // ★ 只睇**標題完全等於**呢個名嘅結果（忽略「疾速追杀2」呢類唔同名）
     const _key = normalizeForMatching(nm);
     let other = false;
@@ -2255,6 +2274,9 @@ async function _tmdbNameOwnedByOtherEntry(name, myTmdbId, myType) {
     }
     return other;
   } catch { return false; }
+  })();
+  _tmdbNameOwnerInFlight.set(_ck0, _run0);
+  try { return await _run0; } finally { if (_tmdbNameOwnerInFlight.get(_ck0) === _run0) _tmdbNameOwnerInFlight.delete(_ck0); }
 }
 
 /**
@@ -2480,9 +2502,13 @@ async function _fetchTmdbRegionTitles(tmdbId, tmdbType) {
     const _otRaw = String(data?.original_title || data?.original_name || '').trim();
     const _ot = (_otRaw && /[\u4e00-\u9fff]/.test(_otRaw)) ? _otRaw : null;
     _tmdbOriginalTitleCache.set(`orig:${type}:${tmdbId}`, { title: _ot, ts: Date.now() });
-    if (data?.release_date) {
+    // ★★ v179：TV 條目用 first_air_date（冇 release_date）→ 原本永遠 miss 快取，
+    //   _fetchTmdbReleaseYear 每次都額外打一跳、串喺 direct-ID 別名解析中間（wave 2 等佢）。
+    //   順手快取埋 → 年份查詢變 cache hit，結果完全一致。
+    const _releaseDateRaw = data?.release_date || data?.first_air_date;
+    if (_releaseDateRaw) {
       _tmdbReleaseDateCache.set(`${type}:${tmdbId}`, {
-        date: String(data.release_date), ts: Date.now()
+        date: String(_releaseDateRaw), ts: Date.now()
       });
     }
   } catch {}
@@ -6306,7 +6332,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.1.0",
+  version: "2.2.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -11237,15 +11263,16 @@ async function getTMDBSeasonDateOrder(baseName, type, season, maxWaitMs = 3000, 
             let best = null, bestScore = -1;
             // ★★ v177：候選評分表（全部都評完先揀，唔係「邊個最高就邊個贏」）★★
             const _scored = [];
-            for (const c of cands) {
-              let cd = null;
-              try {
-                cd = await Widget.http.get(
-                  `https://api.themoviedb.org/3/tv/${c.id}/season/${sNum}` +
-                  `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`,
-                  { timeout: CONFIG.TMDB.REQUEST_TIMEOUT, headers: { 'Accept': 'application/json' } }
-                ).then(_unwrapHttpResponse).catch(() => null);
-              } catch {}
+            // ★ cold-fix：候選 season 資料並行預取（原本逐個 await，8 個候選 = 8 個 RTT 串行；
+            //   評分/揀選邏輯完全不變，只係等待方式並行 → 結果逐字相同）
+            const _candSeasonData = await Promise.all(cands.map(c => Widget.http.get(
+              `https://api.themoviedb.org/3/tv/${c.id}/season/${sNum}` +
+              `?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(CONFIG.TMDB.SEARCH_LANGUAGE_CN || 'zh-CN')}`,
+              { timeout: CONFIG.TMDB.REQUEST_TIMEOUT, headers: { 'Accept': 'application/json' } }
+            ).then(_unwrapHttpResponse).catch(() => null)));
+            for (let _ci = 0; _ci < cands.length; _ci++) {
+              const c = cands[_ci];
+              const cd = _candSeasonData[_ci] || null;
               const ceps = Array.isArray(cd?.episodes) ? cd.episodes : [];
               if (!ceps.length) continue;
               const cset = new Set();
@@ -16161,7 +16188,15 @@ async function extractPlayInfoForCache(item, siteTitle, type, matchInfo, targetI
         //   · 一出現就 await 佢 → 拿到已驗證嘅季序位表
         //   · 逾時都未出現 → 代表**冇任何站**有日期證據 → 唔需要重驗證
         //     → 直接用現有季序位表（行為同從前一致）✅
+        // ★ cold-fix：閘門只喺「可能係綜藝」時先等。普通電視劇/動漫（站方集名唔似綜藝、
+        //   TMDb 集名唔似綜藝、冇月日/完整日期證據）→ 其他站根本唔會建立重驗證 promise
+        //   → 等滿 3500ms 純屬空轉（實測冷搜尋每筆 +3500ms）。綜藝路徑（_maybeVariety /
+        //   TMDb 集名似綜藝 / 有日期證據）維持原行為，判定輸入完全不變。
+        const _gateNeeded = _maybeVariety || !!_stMD || !!_stFD
+          || !!targetInfo?._v175RecheckPromise
+          || _tmdbSeasonLooksVariety(targetInfo?._v175SeasonOrder);
         try {
+          if (!_gateNeeded) throw new Error('__gate_skip__');
           const _gateDeadline = Date.now() + (typeof _V175_RECHECK_GATE_MS === 'number'
             ? _V175_RECHECK_GATE_MS : 3500);
           while (Date.now() < _gateDeadline) {
@@ -18506,7 +18541,8 @@ function _macSearchKey(url, params) {
 //   loadDetail 一次跑 S1~S6，每季 _adapterSearch 同 keyword、同 type，
 //   第二階段 episodes(vodId) 亦與季無關（只差 targetEpisode 選集）。
 //   search 結果與 episodeList 各 cache 30s，六季只打一次站方 API。
-const _ADAPTER_SEARCH_CACHE = new Map();   // key=`siteId|keyword` -> { val, ts }
+const _ADAPTER_SEARCH_CACHE = new Map();
+const _ADAPTER_SEARCH_INFLIGHT = new Map(); // ★ cold-fix: key -> Promise<items>，跨季併發共用在飛 search（唔重複打站方 API）   // key=`siteId|keyword` -> { val, ts }
 const _ADAPTER_EPS_CACHE = new Map();      // key=`siteId|vodId` -> { val, ts }
 const _ADAPTER_SEARCH_TTL = 30000;
 function _adapterCacheGet(map, key, ttl) {
@@ -19631,8 +19667,16 @@ async function _adapterSearch(site, searchQuery, targetInfo, type, targetEpisode
   } else {
   try {
     const _tS = Date.now();
-    items = (site.search || _adapterDefaultSearch)(site, searchQuery);
-    items = await items;
+    // ★ cold-fix：已有同 key 在飛 search → 共用（原本只係完成後先入 cache，
+    //   併發嘅 3 季會喺 cache 寫入前各自重複打一次站方 search）
+    const _existingSearchP = _ADAPTER_SEARCH_INFLIGHT.get(_searchKey);
+    if (_existingSearchP) {
+      items = await _existingSearchP;
+    } else {
+      const _searchP = Promise.resolve().then(() => (site.search || _adapterDefaultSearch)(site, searchQuery));
+      _ADAPTER_SEARCH_INFLIGHT.set(_searchKey, _searchP);
+      try { items = await _searchP; } finally { if (_ADAPTER_SEARCH_INFLIGHT.get(_searchKey) === _searchP) _ADAPTER_SEARCH_INFLIGHT.delete(_searchKey); }
+    }
     _diagT.search = Date.now() - _tS;
   } catch (e) {
     console.warn(`[adapter:${site.id}] search 失敗: ${e?.message || e}`);
@@ -19957,10 +20001,14 @@ function ensureInitOnce() {
     // 內層四個函式各自 try/catch（storage 不可用也不拋），這裡再加 catch
     // 保底：任何意外都不讓初始化異常中斷搜尋（與改前行為一致）。
     _INIT_PROMISE = (async () => {
-      await syncWidgetVersion();
-      await loadRejectingTypeSites();
-      await _preloadTmdbAliasCacheFromStorage();
-      await _purgeStaleTmdbAliasCache();
+      // ★ cold-fix: 關鍵路徑只等「下次搜尋正確性」需要的兩項，且並行；
+      //   preload/purge 係純加速/清理（alias blocking 本身會直讀該 key 嘅 storage），
+      //   改背景執行 → first search 唔再等全量 keys×2 serial 掃描（零結果影響）。
+      await Promise.all([syncWidgetVersion(), loadRejectingTypeSites()]);
+    })().catch(() => {});
+    (async () => {
+      try { await _preloadTmdbAliasCacheFromStorage(); } catch {}
+      try { await _purgeStaleTmdbAliasCache(); } catch {}
     })().catch(() => {});
   }
   return _INIT_PROMISE;
@@ -23419,13 +23467,9 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //
   // ★ 成本：`_fetchTmdbReleaseYear` 已經喺 v167 改成讀 `append_to_response` 快取
   //   → **零額外請求** ✅
-  try {
-    const _yr = await _fetchTmdbReleaseYear(tmdbId, resolvedType || type);
-    if (_yr) {
-      targetInfo._tmdbReleaseYear = _yr;
-      console.log(`[TMDB-direct] 條目發行年份: ${_yr}（TMDb 權威年份，用嚟分辨同系列唔同部）`);
-    }
-  } catch {}
+  // ★ cold-fix：年份查詢同下面嘅擁有權 /search 並行發出（原本串喺擁有權之前等佢）；
+  //   年份只喺擁有權判定完成後先寫入 targetInfo → 判定輸入/結果完全不變
+  const _yearP = _fetchTmdbReleaseYear(tmdbId, resolvedType || type).catch(() => null);
 
   // ★★★ v166：選主別名時，**裸片名要確認係咪本條目自己嘅名** ★★★
   //
@@ -23476,16 +23520,26 @@ async function _applyDirectTmdbAlias(targetInfo, tmdbId, type) {
   //   （_simpNoSub 本身冇副標題 → 唔係裸片名，但都查一次保險）
   const _foreignBareNames = new Set();
   try {
-    for (const _b of [..._simpBare, ..._directBare]) {
-      const _bn = String(_b || '').trim();
-      if (!_bn || _foreignBareNames.has(_bn)) continue;
-      const _other = await _tmdbNameOwnedByOtherEntry(_bn, tmdbId, resolvedType || type);
-      if (_other) _foreignBareNames.add(_bn);
-    }
+    // ★★ v179：擁有權探測並行化（零損失）★★
+    //   原本逐個 await（每個名一跳 /search）串喺別名解析尾端 → wave 2 等晒成串。
+    //   改 Promise.all：探測集合、判定條件完全不變，只係等待方式並行（has 24h 快取）。
+    const _ownToCheck = [...new Set([..._simpBare, ..._directBare].map(b => String(b || '').trim()).filter(Boolean))];
+    const _ownResults = await Promise.all(_ownToCheck.map(async (_bn) => {
+      try { return await _tmdbNameOwnedByOtherEntry(_bn, tmdbId, resolvedType || type); }
+      catch { return false; }
+    }));
+    _ownToCheck.forEach((_bn, _oi) => { if (_ownResults[_oi]) _foreignBareNames.add(_bn); });
   } catch {}
   if (_foreignBareNames.size) {
     console.log(`[TMDB-direct] ★ 屬於其他作品嘅名（唔當本條目主別名）: ${[..._foreignBareNames].join(' | ')}`);
   }
+  try {
+    const _yr = await _yearP;
+    if (_yr) {
+      targetInfo._tmdbReleaseYear = _yr;
+      console.log(`[TMDB-direct] 條目發行年份: ${_yr}（TMDb 權威年份，用嚟分辨同系列唔同部）`);
+    }
+  } catch {}
   const _safeSimpBare = _simpBare.filter(t => !_foreignBareNames.has(String(t || '').trim()));
   const _safeDirectBare = _directBare.filter(t => !_foreignBareNames.has(String(t || '').trim()));
 
