@@ -6332,7 +6332,7 @@ WidgetMetadata = {
   id: "EthanVOD",
   title: "EthanVOD",
   icon: "",
-  version: "2.2.0",
+  version: "2.3.0",
   requiredVersion: "0.0.1",
   description: "聚合搜尋",
   author: "Ethan",
@@ -28752,7 +28752,10 @@ function _v171DeriveVariantList(baseList, variant) {
 
     for (const site of resourceSites) {
       // ② 原始詞補搜（**立即發**，不依賴 TMDb）
-      if (_needOrigSearch) {
+      // ★ 換集加速：MacCMS 已命中整季/整批 cache 時唔使再發原詞補搜。
+      //   _macCacheHit 只會喺「cache 缺目標集」時被清成 false（切集補抓段落），
+      //   所以缺集時照常搜尋，唔影響結果；命中時結果已喺 allResults 入面。
+      if (_needOrigSearch && !_macCacheHit) {
         _wave1Tasks.push(async () => {
           const __t0 = Date.now();
           try {
@@ -28973,7 +28976,7 @@ function _v171DeriveVariantList(baseList, variant) {
         // ★ 實測收益（使用者真實 log 2026-12-05，《水行俠與失落王國》，9511ms）：
         //   3 個年份變體 × 6 站 = 18 個請求，**全部 0 命中**（貢獻 0 條結果）
         //   → base=0 嘅站直接跳過 → 每站慳 3 個請求 → 慢站慳 3 × 1.4s 排隊 ✅
-        const _yearVariantQueries = _buildYearVariantQueries();
+        const _yearVariantQueries = _macCacheHit ? [] : _buildYearVariantQueries();
         for (const _yq of _yearVariantQueries) {
           _wave2Tasks.push(async () => {
             const __t0 = Date.now();
@@ -29073,7 +29076,7 @@ function _v171DeriveVariantList(baseList, variant) {
           });
         }
         // ③ 次順位別名候選補搜（修正「部分命中」）
-        if (_altQ2) {
+        if (_altQ2 && !_macCacheHit) {
           _wave2Tasks.push(async () => {
             const __t0 = Date.now();
             try {
